@@ -364,6 +364,20 @@ async function handleJobApplied(job) {
   const data = await chrome.storage.local.get(['appliedJobs']);
   const applied = data.appliedJobs || [];
 
+  // Deduplicate against duplicate events for the same job within 2 minutes
+  const isDuplicate = applied.some(j => {
+    if (job.jk && j.jk === job.jk) return true;
+    if (j.title === job.title && j.company === job.company) {
+      const timeDiff = Math.abs(Date.now() - new Date(j.appliedAt).getTime());
+      if (timeDiff < 120000) return true;
+    }
+    return false;
+  });
+
+  if (isDuplicate) {
+    return { success: true, appliedCount: applied.length };
+  }
+
   job.appliedAt = new Date().toISOString();
   applied.unshift(job);
   await chrome.storage.local.set({ appliedJobs: applied });

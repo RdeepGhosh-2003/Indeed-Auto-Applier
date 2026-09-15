@@ -8,6 +8,7 @@ This document serves as the permanent chronological reference for all updates, f
 
 | Version | Date & Timestamp | Type | Key Highlights |
 |---|---|---|---|
+| **`v1.1.4`** | 2026-09-15 22:30 IST | **Autonomous Wizard & Resume Engine** | Ported proven autonomous form-filler from SpeedFill: handles modern embedded PDF resume preview with CV options, auto-advances when questions = 0, injects 1-click `💾 Save to SpeedFill` button, fast-polls submit enablement, adds `content.css`, and deduplicates background job submissions. |
 | **`v1.1.3`** | 2026-09-11 16:35 IST | **Location Matcher Upgrade** | Enabled countrywide matching for `targetLocation: "India"` so Indian cities (Bengaluru, Pune, Mumbai, Delhi, etc.) aren't falsely skipped as "Outside Target Location"; added Delhi/NCR/Gurgaon/Noida alias resolution. |
 | **`v1.1.2`** | 2026-09-11 15:15 IST | **Core Accounting & Opportunity Protection** | Auto-saves incomplete Indeed applications to Saved Jobs with reason `⚠️ Incomplete: [Reason]`; ensures `Scanned = Applied + Saved + Skipped` is always 100% mathematically balanced; styles manual-review jobs with prominent coral badge in Saved tab. |
 | **`v1.1.1`** | 2026-09-11 13:00 IST | **UI & Spacing Optimization** | Eliminated empty height void in Filter Drop-off Breakdown, enabled auto-sizing on logs history table, shortened Saved tab label to prevent tab bar crowding, reconciled drop-off count with historical period skips. |
@@ -32,6 +33,23 @@ This document serves as the permanent chronological reference for all updates, f
 ---
 
 ## 🔍 Detailed Version Records
+
+### `v1.1.4` — Autonomous Multi-Step Form Filler & Modern Resume Auto-Advance
+- **Date**: September 15, 2026 (22:30 IST)
+- **Commits**: `feat(filler): v1.1.4 - autonomous multi-step form filler, modern resume/CV preview auto-advance, interactive QA learner, and submit monitor`
+- **Files Modified**: `scripts/form-filler.js`, `scripts/applier.js`, `scripts/background.js`, `scripts/content.css`, `manifest.json`, `CHANGELOG.md`, `walkthrough.md`.
+- **Root Cause Solved:**
+  - In earlier versions, `scripts/form-filler.js` was passive and lacked self-advancing mutation observation.
+  - On Indeed's newer embedded PDF document preview (showing "⚙️ CV options" and a "Continue" button with 0 input fields), the extension failed to recognize the viewer and sat idle until the crawler timed out after 8 seconds and aborted the application.
+  - Furthermore, MV3 `chrome.tabs.sendMessage` without frame options delivered messages only to `frameId: 0`, leaving subframe wizards without advance instructions.
+- **What Was Added / Updated:**
+  1. **📄 Modern CV / Resume Preview Detection**: Updated `handleResumeStep` to recognize both legacy resume radio cards and Indeed's modern embedded PDF document preview with "⚙️ CV options" (`button[aria-label*="cv" i]`, `[class*="cv-options"]`, `[class*="document-viewer"]`). With 0 screening questions present, it automatically triggers `clickContinueButton(appContainer)` after a human-like delay (600ms).
+  2. **⚡ Autonomous MutationObserver Engine**: `scripts/form-filler.js` now runs with active DOM mutation observation in both top window and application iframes (`all_frames: true`). Every step transition automatically triggers field filling, radio answering, select options matching, and intermediate advancement.
+  3. **💾 Interactive 1-Click "Save to SpeedFill" Button**: Ported from `Indeed/Extension`. When a user manually answers or adjusts an unrecognised question in an active application, the extension injects a styled `💾 Save to SpeedFill` button (`.speedfill-save-btn`) that instantly saves the question keywords and answer into `userProfile.screening` in persistent storage and immediately resumes auto-advance.
+  4. **🎯 Enabled-State Submit Monitor**: Added `monitorCaptchaAndSubmit(container)` polling at 150ms intervals. As soon as Indeed enables the final "Submit your application" button, it triggers synthetic click and records the application.
+  5. **🛡️ Job Submission Deduplication**: Added deduplication guard in `handleJobApplied` (`scripts/background.js`) to prevent duplicate counts or logs if both the iframe filler and the parent crawler confirm completion.
+  6. **🎨 Injected Stylesheet**: Added `scripts/content.css` to `manifest.json` content scripts for field warning outlines (`.speedfill-warning`), green field highlights (`.speedfill-highlight`), and save buttons (`.speedfill-save-btn`).
+  7. **⏱️ Enhanced Crawler Coordination**: Expanded `executeIndeedApplication` in `scripts/applier.js` to allow up to 18 steps and 20+ seconds per question to accommodate interactive user answers or slow-loading subframes without prematurely aborting.
 
 ### `v1.1.3` — Countrywide India & City Alias Location Matching
 - **Date**: September 11, 2026 (16:35 IST)

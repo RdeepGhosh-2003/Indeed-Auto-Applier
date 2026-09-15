@@ -304,9 +304,9 @@
   // Execute Indeed Apply wizard flow with cross-frame coordination
   async function executeIndeedApplication(profile, settings) {
     log('Waiting for application wizard modal/frame to load...', 'info');
-    await sleep(2500);
+    await sleep(2000);
 
-    const maxSteps = 12;
+    const maxSteps = 18;
     let stepCount = 0;
     let consecutiveStuckSteps = 0;
 
@@ -335,14 +335,16 @@
             return { success: true };
           }
 
-          const fillRes = window.IndeedAutoFormFiller.fillCurrentStep(profile);
-          log(`Step ${stepCount}: Auto-filled ${fillRes?.filled || 0} fields.`, 'info');
-          await humanDelay(settings?.stepDelayMs || 1200);
+          const fillRes = window.IndeedAutoFormFiller.fillCurrentForm();
+          if (fillRes > 0) {
+            log(`Step ${stepCount}: Auto-filled ${fillRes} fields.`, 'info');
+          }
+          await humanDelay(settings?.stepDelayMs || 1000);
 
           const advRes = await window.IndeedAutoFormFiller.advanceOrSubmit(localContainer);
           if (advRes?.action === 'submitted') {
             log('Clicked Submit Application button!', 'info');
-            await sleep(3000);
+            await sleep(2500);
             if (window.IndeedAutoFormFiller.isApplicationSubmitted(localContainer)) {
               window.IndeedAutoFormFiller.closeModal();
               return { success: true };
@@ -350,7 +352,7 @@
             handled = true;
           } else if (advRes?.action === 'advanced') {
             log('Advanced to next step...', 'info');
-            await sleep(2000);
+            await sleep(1500);
             handled = true;
           }
         }
@@ -369,7 +371,7 @@
               if (chrome.runtime.lastError) resolve(null);
               else resolve(resp);
             });
-            setTimeout(() => resolve(null), 4000);
+            setTimeout(() => resolve(null), 3000);
           });
 
           if (response && response.handled) {
@@ -379,11 +381,11 @@
             } else if (response.action === 'captcha_detected') {
               playAudioChime();
               log('⚠️ CAPTCHA detected in application frame! Pausing...', 'warning');
-              await sleep(5000);
+              await sleep(4000);
               handled = true;
             } else if (response.action === 'advanced') {
               log(`Step ${stepCount}: Auto-filled ${response.filled || 0} fields & advanced in application frame.`, 'info');
-              await sleep(2000);
+              await sleep(1500);
               handled = true;
             }
           }
@@ -399,7 +401,7 @@
           const idoc = iframe.contentDocument || iframe.contentWindow?.document;
           if (idoc && idoc.body) {
             const subSubmitted = idoc.querySelector('.ia-Confirmation, [data-testid="ia-Confirmation"], [data-testid*="success"]');
-            if (subSubmitted || idoc.body.innerText.toLowerCase().includes('application submitted')) {
+            if (subSubmitted || idoc.body.innerText.toLowerCase().includes('application submitted') || idoc.body.innerText.toLowerCase().includes('you applied')) {
               log('🎉 Confirmation detected in iframe: Application submitted!', 'success');
               return { success: true };
             }
@@ -417,14 +419,14 @@
       } else {
         consecutiveStuckSteps++;
         if (consecutiveStuckSteps === 2) {
-          log('⚠️ Wizard waiting for input: please review any required fields...', 'warning');
+          log('⚠️ Wizard waiting for input: please review any required fields or click Continue...', 'warning');
         }
-        if (consecutiveStuckSteps >= 4) {
-          log('⚠️ Wizard could not advance past current step. Closing modal to proceed with remaining jobs.', 'warning');
+        if (consecutiveStuckSteps >= 10) {
+          log('⚠️ Wizard could not advance past current step. Closing modal to auto-save and proceed.', 'warning');
           window.IndeedAutoFormFiller?.closeModal();
           return { success: false, reason: 'unresolved_fields' };
         }
-        await sleep(2000);
+        await sleep(1800);
       }
     }
 

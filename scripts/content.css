@@ -1,0 +1,116 @@
+/* Indeed SpeedFill - Injected Styles */
+
+.speedfill-highlight {
+  border-color: #10b981 !important;
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.25) !important;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.speedfill-warning {
+  border-color: #f59e0b !important;
+  box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.35) !important;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+
+
+/* Smart Q&A Save Button */
+.speedfill-save-btn {
+  background-color: #10b981;
+  color: #fff;
+  border: none;
+  border-radius: 4px;
+  padding: 4px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  margin-left: 8px;
+  box-shadow: 0 2px 5px rgba(0,0,0,0.2);
+  transition: all 0.2s;
+  vertical-align: middle;
+  z-index: 9999;
+}
+
+.speedfill-save-btn:hover {
+  background-color: #059669;
+  transform: translateY(-1px);
+}
+
+.speedfill-save-btn.saved {
+  background-color: #4b5563;
+  cursor: default;
+}
+
+/* AI Cover Letter Button */
+.speedfill-ai-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: linear-gradient(135deg, #d946ef, #8b5cf6);
+  color: #fff;
+  border: none;
+  border-radius: 6px;
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  margin-bottom: 8px;
+  box-shadow: 0 2px 10px rgba(217, 70, 239, 0.3);
+  transition: all 0.2s;
+  z-index: 9999;
+}
+
+.speedfill-ai-btn:hover {
+  filter: brightness(1.1);
+  transform: translateY(-1px);
+}
+
+.speedfill-ai-btn:disabled {
+  background: #9ca3af;
+  cursor: not-allowed;
+  transform: none;
+  box-shadow: none;
+}
+
+/* Indeed Search Fill Button */
+.indeed-search-fill-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background-color: #2557a7;
+  color: #ffffff;
+  border: 1px solid #2557a7;
+  border-radius: 8px;
+  padding: 8px 16px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.4;
+  cursor: pointer;
+  margin-left: 8px;
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
+  transition: background-color 0.2s ease, transform 0.1s ease, box-shadow 0.2s ease;
+  vertical-align: middle;
+  z-index: 1000;
+  user-select: none;
+}
+
+.indeed-search-fill-btn:hover {
+  background-color: #124080;
+  border-color: #124080;
+  box-shadow: 0 4px 8px rgba(0, 0, 0, 0.15);
+}
+
+.indeed-search-fill-btn:active {
+  transform: translateY(1px);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.1);
+}
+
+.indeed-search-fill-btn svg {
+  width: 16px;
+  height: 16px;
+  fill: currentColor;
+  flex-shrink: 0;
+}
+
