@@ -1,8 +1,8 @@
 /**
- * Indeed Auto-Applier - Autonomous Form Filler Engine (v1.1.4)
+ * Indeed Auto-Applier - Autonomous Form Filler Engine (v1.1.5)
  * Autonomous multi-step form completion, CV/resume auto-selection and auto-advance,
  * smart radio answering, custom dropdown handling, interactive auto-learning,
- * and robust application submission across parent and iframe contexts.
+ * ironclad anti-overwrite guards for user-edited/date fields, and submit monitor.
  */
 
 (function() {
@@ -109,6 +109,71 @@
         if (currentJobTitle === 'Unknown Role') currentJobTitle = parsedTitle;
       }
     }
+  }
+
+  // Detect whether an input is a date picker field
+  function isDateField(el) {
+    if (!el) return false;
+    if (el.type === 'date') return true;
+    if (el.getAttribute('aria-haspopup') === 'dialog' || el.getAttribute('aria-haspopup') === 'true') return true;
+
+    const id = (el.id || '').toLowerCase();
+    const name = (el.name || '').toLowerCase();
+    const placeholder = (el.placeholder || '').toLowerCase();
+    const cls = (el.className || '').toLowerCase();
+    const ariaLabel = (el.getAttribute('aria-label') || '').toLowerCase();
+
+    if (placeholder.includes('yyyy') || placeholder.includes('dd/mm') || placeholder.includes('mm/dd') || placeholder.includes('date') || placeholder.includes('select date')) return true;
+    if (id.includes('date') || name.includes('date') || cls.includes('date') || cls.includes('datepicker') || cls.includes('calendar')) return true;
+    if (ariaLabel.includes('date') || ariaLabel.includes('calendar')) return true;
+
+    const parent = el.closest('.ia-Questions-item, [class*="FormGroup"], div[class*="Question"]') || el.parentElement;
+    if (parent) {
+      const hasCalBtn = parent.querySelector('button[aria-label*="calendar" i], button[aria-label*="date" i], [class*="calendar" i], [data-testid*="calendar" i], svg[class*="calendar" i], [aria-haspopup="dialog"]');
+      if (hasCalBtn) return true;
+      const header = parent.querySelector('legend, h1, h2, h3, h4, label, [class*="label"], [class*="title"], p');
+      if (header) {
+        const txt = header.textContent.toLowerCase();
+        if ((txt.includes('when are you available') || txt.includes('start date') || txt.includes('earliest date')) && parent.querySelector('button, svg')) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  // Convert text answers (e.g. "Immediate to 15 Days") into valid formatted date string for datepickers
+  function getValidDateForInput(input, preferredValue) {
+    const now = new Date();
+    let targetDate = new Date();
+
+    const valStr = String(preferredValue || '').toLowerCase().trim();
+    if (valStr.includes('immediate') || valStr.includes('0 day') || valStr.includes('now') || !preferredValue) {
+      targetDate = now;
+    } else {
+      const numMatch = valStr.match(/\d+/);
+      if (numMatch) {
+        const days = parseInt(numMatch[0], 10);
+        if (days > 0 && days <= 90) {
+          targetDate = new Date(now.getTime() + days * 24 * 60 * 60 * 1000);
+        }
+      }
+    }
+
+    const yyyy = targetDate.getFullYear();
+    const mm = String(targetDate.getMonth() + 1).padStart(2, '0');
+    const dd = String(targetDate.getDate()).padStart(2, '0');
+
+    const placeholder = (input.placeholder || '').toLowerCase();
+    if (placeholder.includes('yyyy-mm-dd') || input.type === 'date') {
+      return `${yyyy}-${mm}-${dd}`;
+    }
+    if (placeholder.includes('mm/dd') || placeholder.includes('mm-dd')) {
+      return `${mm}/${dd}/${yyyy}`;
+    }
+
+    // Default Indian / international format (DD/MM/YYYY)
+    return `${dd}/${mm}/${yyyy}`;
   }
 
   function setSelectValue(selectEl, value) {
@@ -645,8 +710,36 @@
     }
   }
 
+  // Handle active user interaction: instantly lock fields from being overwritten
+  function handleUserInteractionStart(e) {
+    window._speedfillUserInteracting = true;
+    clearTimeout(window._speedfillUserInteractTimer);
+    window._speedfillUserInteractTimer = setTimeout(() => {
+      window._speedfillUserInteracting = false;
+    }, 3000);
+
+    const target = e.target;
+    if (!target) return;
+
+    if (['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON'].includes(target.tagName) || target.closest('button, [role="button"], [role="gridcell"], [role="option"], [role="dialog"], [class*="calendar"], [class*="picker"]')) {
+      const input = target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT'
+        ? target
+        : target.closest('.ia-Questions-item, [class*="FormGroup"], div[class*="Question"]')?.querySelector('input, textarea, select');
+
+      if (input) {
+        input.dataset.speedfillUserEdited = 'true';
+      }
+      const wrapper = target.closest('.ia-Questions-item, [class*="FormGroup"], div[class*="Question"]');
+      if (wrapper) {
+        wrapper.dataset.speedfillUserEdited = 'true';
+      }
+    }
+  }
+
   function handleUserManualInput(e) {
     if (e && !e.isTrusted) return;
+
+    handleUserInteractionStart(e);
 
     const el = e.target;
     if (!el) return;
@@ -654,7 +747,7 @@
     if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') {
       el.dataset.speedfillUserEdited = 'true';
     }
-    const wrapper = el.closest('[class*="FormGroup"], .ia-Questions-item');
+    const wrapper = el.closest('[class*="FormGroup"], .ia-Questions-item, div[class*="Question"]');
     if (wrapper) wrapper.dataset.speedfillUserEdited = 'true';
 
     if (!window.SpeedFillMatcher?.isSearchInput(el)) {
@@ -685,9 +778,17 @@
 
     if (appContainer.dataset.speedfillListenersAttached) return;
 
+    // Capture all user interactions immediately at capture phase to lock fields before any mutation occurs
+    appContainer.addEventListener('focusin', handleUserInteractionStart, true);
+    appContainer.addEventListener('mousedown', handleUserInteractionStart, true);
+    appContainer.addEventListener('pointerdown', handleUserInteractionStart, true);
+    appContainer.addEventListener('keydown', handleUserInteractionStart, true);
+    document.addEventListener('mousedown', handleUserInteractionStart, true);
+
     appContainer.addEventListener('change', handleUserManualInput);
     appContainer.addEventListener('input', handleUserManualInput);
     appContainer.addEventListener('click', (e) => {
+      handleUserInteractionStart(e);
       if (e.target && e.target.tagName && (e.target.tagName.toLowerCase() === 'input' || e.target.type === 'radio')) {
         setTimeout(() => handleUserManualInput(e), 100);
       }
@@ -727,14 +828,42 @@
       if (input.offsetWidth === 0 && input.offsetHeight === 0) return;
       if (window.SpeedFillMatcher?.isNonApplicationInput(input)) return;
 
-      if (document.activeElement === input || input.dataset.speedfillUserEdited === 'true') return;
-      const wrapper = input.closest('[class*="FormGroup"], .ia-Questions-item');
+      const wrapper = input.closest('[class*="FormGroup"], .ia-Questions-item, div[class*="Question"]');
+
+      // 🛡️ GUARD 1: User is currently typing, focused, or active anywhere in this input or its parent question group
+      if (document.activeElement === input) return;
+      if (wrapper && wrapper.contains(document.activeElement)) return;
+
+      // 🛡️ GUARD 2: Field or question group has been edited/touched by user
+      if (input.dataset.speedfillUserEdited === 'true') return;
       if (wrapper && wrapper.dataset.speedfillUserEdited === 'true') return;
+
+      // 🛡️ GUARD 3: GLOBAL USER INTERACTION LOCK
+      // If user interacted with any form element in the last 3 seconds, pause auto-filling to prevent fighting
+      if (window._speedfillUserInteracting) return;
+
+      // 🛡️ GUARD 4: NEVER OVERWRITE AN ALREADY FILLED FIELD!
+      // If input already has a non-empty value, DO NOT OVERWRITE IT!
+      const currentVal = (input.value !== null && input.value !== undefined) ? String(input.value).trim() : '';
+      if (currentVal !== '') {
+        return;
+      }
 
       const match = window.SpeedFillMatcher?.matchField(input, prof);
       if (match && match.value) {
-        const success = window.SpeedFillMatcher.setNativeInputValue(input, match.value);
-        if (success) filledCount++;
+        let fillVal = match.value;
+
+        // 🛡️ GUARD 5: Date Field Protection
+        // If this is a date field, convert text answers like "Immediate to 15 Days" into a valid date!
+        if (isDateField(input)) {
+          fillVal = getValidDateForInput(input, fillVal);
+        }
+
+        const success = window.SpeedFillMatcher.setNativeInputValue(input, fillVal);
+        if (success) {
+          input.dataset.speedfillAutoFilled = 'true';
+          filledCount++;
+        }
       }
     });
 
@@ -743,6 +872,21 @@
     selects.forEach(select => {
       if (select.offsetWidth === 0 && select.offsetHeight === 0) return;
       if (window.SpeedFillMatcher?.isNonApplicationInput(select)) return;
+
+      const wrapper = select.closest('[class*="FormGroup"], .ia-Questions-item, div[class*="Question"]');
+      if (document.activeElement === select) return;
+      if (wrapper && wrapper.contains(document.activeElement)) return;
+      if (select.dataset.speedfillUserEdited === 'true') return;
+      if (wrapper && wrapper.dataset.speedfillUserEdited === 'true') return;
+      if (window._speedfillUserInteracting) return;
+
+      // If already has a selected value other than placeholder
+      if (select.value && select.value !== '' && select.selectedIndex > 0) {
+        const selectedText = (select.options[select.selectedIndex]?.text || '').toLowerCase();
+        if (!selectedText.includes('select') && !selectedText.includes('choose')) {
+          return;
+        }
+      }
 
       const match = window.SpeedFillMatcher?.matchField(select, prof);
       if (match && match.value) {

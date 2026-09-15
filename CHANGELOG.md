@@ -8,6 +8,7 @@ This document serves as the permanent chronological reference for all updates, f
 
 | Version | Date & Timestamp | Type | Key Highlights |
 |---|---|---|---|
+| **`v1.1.5`** | 2026-09-15 23:05 IST | **Anti-Overwrite Guards & Date Picker Fix** | Fixed input re-writing loop on date fields: added non-empty field preservation guard, active user interaction lock (`window._speedfillUserInteracting`), capture-phase listeners on all clicks/focus/datepickers, and automatic date conversion (`DD/MM/YYYY`) for date fields. |
 | **`v1.1.4`** | 2026-09-15 22:30 IST | **Autonomous Wizard & Resume Engine** | Ported proven autonomous form-filler from SpeedFill: handles modern embedded PDF resume preview with CV options, auto-advances when questions = 0, injects 1-click `💾 Save to SpeedFill` button, fast-polls submit enablement, adds `content.css`, and deduplicates background job submissions. |
 | **`v1.1.3`** | 2026-09-11 16:35 IST | **Location Matcher Upgrade** | Enabled countrywide matching for `targetLocation: "India"` so Indian cities (Bengaluru, Pune, Mumbai, Delhi, etc.) aren't falsely skipped as "Outside Target Location"; added Delhi/NCR/Gurgaon/Noida alias resolution. |
 | **`v1.1.2`** | 2026-09-11 15:15 IST | **Core Accounting & Opportunity Protection** | Auto-saves incomplete Indeed applications to Saved Jobs with reason `⚠️ Incomplete: [Reason]`; ensures `Scanned = Applied + Saved + Skipped` is always 100% mathematically balanced; styles manual-review jobs with prominent coral badge in Saved tab. |
@@ -33,6 +34,19 @@ This document serves as the permanent chronological reference for all updates, f
 ---
 
 ## 🔍 Detailed Version Records
+
+### `v1.1.5` — Anti-Overwrite Protection & Smart Datepicker Conversion
+- **Date**: September 15, 2026 (23:05 IST)
+- **Commits**: `fix(filler): v1.1.5 - ironclad anti-overwrite protection for user-edited fields and datepicker date conversion`
+- **Files Modified**: `scripts/form-filler.js`, `manifest.json`, `CHANGELOG.md`, `walkthrough.md`.
+- **Root Cause Solved:**
+  - When the screening Q&A bank matched "When are you available to start? *" to `"Immediate to 15 Days"`, the text was injected into a date picker field. Because Indeed requires a date, the field failed validation and the user opened the calendar popover to select a valid date.
+  - However, every time the user clicked on the calendar dropdown or attempted to edit the field, the DOM mutation re-triggered `fillCurrentForm()`. Since `document.activeElement` shifted to the calendar popover or button, `fillCurrentForm` repeatedly overwrote the user's selection with `"Immediate to 15 Days"`, trapping the user in a continuous rewrite loop.
+- **What Was Added / Updated:**
+  1. **🛡️ Non-Empty Field Preservation Guard**: `fillCurrentForm` now checks `currentVal !== ''`. If an input already contains a value (whether previously auto-filled, selected from a picker, or typed), it is strictly skipped and NEVER overwritten on subsequent DOM mutations.
+  2. **🔒 Instant Capture-Phase User Interaction Locking**: Attached capture-phase listeners (`focusin`, `mousedown`, `pointerdown`, `keydown`) across the application container and document. The instant a user clicks a calendar icon, touches a field, or interacts with a datepicker popover, the input and its question wrapper are stamped with `dataset.speedfillUserEdited = 'true'` and a 3-second global lock (`window._speedfillUserInteracting = true`) prevents any background auto-filling.
+  3. **📅 Smart Date Picker Detection & Conversion**: Added `isDateField` detecting `input[type="date"]`, `[aria-haspopup="dialog"]`, calendar icons/buttons, and date placeholders. When a date field is matched, text answers like "Immediate to 15 Days" are automatically converted into valid date strings (e.g. `15/09/2026` or `YYYY-MM-DD`) matching the field format, preventing invalid input states.
+  4. **🎯 Question Group Activity Guard**: If `document.activeElement` is located anywhere inside the question wrapper (such as a calendar popover, time/date grid, or month dropdown), the field is protected from auto-fill updates.
 
 ### `v1.1.4` — Autonomous Multi-Step Form Filler & Modern Resume Auto-Advance
 - **Date**: September 15, 2026 (22:30 IST)
