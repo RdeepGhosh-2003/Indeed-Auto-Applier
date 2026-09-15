@@ -93,14 +93,23 @@
     // Target Role (Specific compound keys)
     { keys: ['target job title', 'desired job title', 'target role', 'desired position', 'desired role', 'role applying for', 'job title showing relevant experience'], path: 'work.targetRole.jobTitle' },
     { keys: ['target location', 'preferred location', 'desired city'], path: 'work.targetRole.targetLocation' },
-    { keys: ['expected fixed ctc', 'expected fixed', 'expected ctc', 'expected salary', 'desired salary', 'expected compensation', 'salary expectation'], path: 'work.targetRole.expectedSalary' },
+    { keys: [
+        'expected fixed ctc', 'expected fixed', 'expected ctc', 'expected salary',
+        'desired salary', 'expected compensation', 'salary expectation',
+        'please share your expected salary', 'share your expected salary',
+        'what is your expected salary', 'expected annual salary', 'expected monthly salary'
+      ], path: 'work.targetRole.expectedSalary' },
     { keys: ['notice period', 'how soon can you start', 'notice'], path: 'work.targetRole.noticePeriod' },
 
     // Current Role (Specific compound keys)
     { keys: ['current job title', 'present position', 'recent job title', 'current role'], path: 'work.currentRole.jobTitle' },
     { keys: ['current company', 'present company', 'company name'], path: 'work.currentRole.company' },
     { keys: ['years of experience', 'years experience', 'total experience', 'experience in years'], path: 'work.currentRole.yearsExperience' },
-    { keys: ['current fixed ctc', 'current fixed', 'fixed ctc', 'current ctc', 'current salary', 'present salary', 'current compensation'], path: 'work.currentRole.currentSalary' },
+    { keys: [
+        'current fixed ctc', 'current fixed', 'fixed ctc', 'current ctc', 'current salary',
+        'present salary', 'current compensation', 'please share your current salary',
+        'share your current salary', 'what is your current salary', 'current annual salary', 'current monthly salary'
+      ], path: 'work.currentRole.currentSalary' },
 
     // Personal Details (Specific compound keys)
     { keys: ['first name', 'given name'], path: 'personal.firstName' },
@@ -254,6 +263,32 @@
   }
 
   /**
+   * Detect whether an element is an error message, alert badge, or validation notice
+   */
+  function isErrorOrAlertElement(node) {
+    if (!node) return false;
+    const cls = (node.className || '').toString().toLowerCase();
+    const role = (node.getAttribute ? (node.getAttribute('role') || '') : '').toLowerCase();
+    const id = (node.id || '').toLowerCase();
+    if (
+      cls.includes('error') || cls.includes('alert') || cls.includes('invalid') || cls.includes('feedback') ||
+      role === 'alert' || id.includes('error') || id.includes('alert')
+    ) {
+      return true;
+    }
+    const txt = (node.textContent || '').toLowerCase();
+    if (
+      txt.includes('to continue') ||
+      txt.includes('choose an option') ||
+      txt.includes('answer this question') ||
+      txt.includes('please answer')
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  /**
    * Find label text associated with a given input element
    */
   function getElementLabelText(el) {
@@ -262,12 +297,12 @@
     // 1. Explicit <label for="id">
     if (el.id) {
       const labelEl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-      if (labelEl) labelTexts.push(labelEl.textContent);
+      if (labelEl && !isErrorOrAlertElement(labelEl)) labelTexts.push(labelEl.textContent);
     }
 
     // 2. Parent <label>
     const parentLabel = el.closest ? el.closest('label') : null;
-    if (parentLabel) {
+    if (parentLabel && !isErrorOrAlertElement(parentLabel)) {
       labelTexts.push(parentLabel.textContent);
     }
 
@@ -278,7 +313,7 @@
       for (const id of ids) {
         if (id) {
           const target = document.getElementById(id);
-          if (target && target.textContent) {
+          if (target && !isErrorOrAlertElement(target) && target.textContent) {
             labelTexts.push(target.textContent);
           }
         }
@@ -299,30 +334,44 @@
         // Check aria-labelledby on container
         const cAriaLabelledBy = container.getAttribute('aria-labelledby');
         if (cAriaLabelledBy) {
-          const target = document.getElementById(cAriaLabelledBy);
-          if (target && target.textContent) labelTexts.push(target.textContent);
+          const ids = cAriaLabelledBy.trim().split(/\s+/);
+          for (const id of ids) {
+            const target = document.getElementById(id);
+            if (target && !isErrorOrAlertElement(target) && target.textContent) {
+              labelTexts.push(target.textContent);
+            }
+          }
         }
 
-        const heading = container.querySelector('h1, h2, h3, h4, legend, [id$="-label"]');
-        if (heading) {
+        const heading = container.querySelector(
+          'legend, label:not([class*="error" i]), [class*="label" i]:not([class*="error" i]), [class*="title" i], [class*="header" i], [class*="question" i]:not([class*="error" i]), h1, h2, h3, h4, [id*="label" i]'
+        );
+        if (heading && !isErrorOrAlertElement(heading) && heading.textContent) {
           labelTexts.push(heading.textContent);
         } else {
-          const fallback = Array.from(container.querySelectorAll('[class*="label"], [class*="Label"], [class*="header"], [class*="title"], [class*="question"], p, span'))
-            .find(el2 => el2 !== el && !el2.querySelector('input, select, textarea') && !el2.closest('label:has(input)'));
-          if (fallback) labelTexts.push(fallback.textContent);
+          const fallbackCandidates = Array.from(container.querySelectorAll('label, [class*="label" i], [class*="header" i], [class*="title" i], [class*="question" i], p, span'))
+            .filter(el2 => el2 !== el && !isErrorOrAlertElement(el2) && !el2.querySelector('input, select, textarea') && !el2.closest('label:has(input)'));
+          if (fallbackCandidates.length > 0 && fallbackCandidates[0].textContent) {
+            labelTexts.push(fallbackCandidates[0].textContent);
+          }
         }
       }
     }
 
     // 6. Check previous sibling elements
-    if (el.previousElementSibling && el.previousElementSibling.textContent) {
+    if (el.previousElementSibling && !isErrorOrAlertElement(el.previousElementSibling) && el.previousElementSibling.textContent) {
       labelTexts.push(el.previousElementSibling.textContent);
     }
-    if (el.parentElement && el.parentElement.previousElementSibling && el.parentElement.previousElementSibling.textContent) {
+    if (el.parentElement && el.parentElement.previousElementSibling && !isErrorOrAlertElement(el.parentElement.previousElementSibling) && el.parentElement.previousElementSibling.textContent) {
       labelTexts.push(el.parentElement.previousElementSibling.textContent);
     }
 
-    return labelTexts.join(' ').toLowerCase().replace(/\s+/g, ' ').trim();
+    let combined = labelTexts.join(' ').toLowerCase();
+    // Strip validation error phrases from label text if they leaked in
+    combined = combined.replace(/choose an option to continue\.?/gi, ' ');
+    combined = combined.replace(/answer this question to continue\.?/gi, ' ');
+    combined = combined.replace(/please answer this question\.?/gi, ' ');
+    return combined.replace(/\s+/g, ' ').trim();
   }
 
   /**
@@ -349,6 +398,14 @@
       }
     }
 
+    // Special fallback for expected salary if only current salary is set in profile
+    if (
+      (labelText.includes('expected salary') || labelText.includes('desired salary') || labelText.includes('expected ctc')) &&
+      profile.work?.currentRole?.currentSalary
+    ) {
+      return { value: profile.work.currentRole.currentSalary, confidence: 0.80, keyMatched: 'current salary fallback' };
+    }
+
     // Check screening Q&A bank
     if (profile.screening && Array.isArray(profile.screening)) {
       const cleanLabelText = labelText.replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
@@ -362,7 +419,7 @@
           if (!kw) continue;
 
           // 1. Direct phrase containment
-          if (cleanLabelText.includes(kw) || labelText.includes(kw) || kw.includes(cleanLabelText)) {
+          if (cleanLabelText.includes(kw) || labelText.includes(kw) || (cleanLabelText.length >= 4 && kw.includes(cleanLabelText))) {
             return { value: item.answer, confidence: 0.95, keyMatched: kw };
           }
 
@@ -584,6 +641,34 @@
     return t.includes('office') || t.includes('work from') || t.includes('commute') || t.includes('relocate') || t.includes('on-site') || t.includes('hybrid') || t.includes('in-person') || t.includes('days/week') || t.includes('hyderabad');
   }
 
+  /**
+   * Safely set checked state on HTMLInputElement (checkbox or radio) and trigger synthetic React events
+   */
+  function setNativeCheckboxRadio(el, checked = true) {
+    if (!el) return false;
+    if (el.checked === checked) return true;
+
+    try {
+      const descriptor = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'checked');
+      if (descriptor && descriptor.set) {
+        descriptor.set.call(el, checked);
+      } else {
+        el.checked = checked;
+      }
+    } catch (_) {
+      el.checked = checked;
+    }
+
+    try {
+      el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    } catch (_) {
+      el.click();
+    }
+    return true;
+  }
+
   const SpeedFillMatcher = {
     matchField,
     getElementLabelText,
@@ -591,11 +676,13 @@
     getAppContainer,
     isInsideExcludedContainer,
     isNonApplicationInput,
+    isErrorOrAlertElement,
     findSearchContainer,
     getSearchInputs,
     extractSearchFillData,
     isIndeedPage,
     setNativeInputValue,
+    setNativeCheckboxRadio,
     normalizeDegreeCategory,
     normalizeNoticePeriod,
     normalizeProficiencyLevel,

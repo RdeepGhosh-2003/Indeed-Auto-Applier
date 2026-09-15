@@ -1,8 +1,9 @@
 /**
- * Indeed Auto-Applier - Autonomous Form Filler Engine (v1.1.5)
- * Autonomous multi-step form completion, CV/resume auto-selection and auto-advance,
- * smart radio answering, custom dropdown handling, interactive auto-learning,
- * ironclad anti-overwrite guards for user-edited/date fields, and submit monitor.
+ * Indeed Auto-Applier - Autonomous Form Filler Engine (v1.1.6)
+ * Autonomous multi-step form completion, checkbox & shift group selection,
+ * smart radio answering, CV/resume auto-selection and auto-advance,
+ * custom dropdown handling, interactive auto-learning,
+ * ironclad anti-overwrite protection for user-edited/date fields, and submit monitor.
  */
 
 (function() {
@@ -318,6 +319,190 @@
     return count;
   }
 
+  function getCheckboxLabelText(cbEl, groupContainer) {
+    if (!cbEl) return '';
+    let texts = [];
+    if (cbEl.id) {
+      const lbl = groupContainer.querySelector(`label[for="${CSS.escape(cbEl.id)}"]`);
+      if (lbl && lbl.textContent) texts.push(lbl.textContent);
+    }
+    const parentLbl = cbEl.closest('label');
+    if (parentLbl && parentLbl.textContent) texts.push(parentLbl.textContent);
+    if (cbEl.getAttribute('aria-label')) texts.push(cbEl.getAttribute('aria-label'));
+    if (cbEl.value && cbEl.value !== 'on') texts.push(cbEl.value);
+    if (cbEl.nextElementSibling && cbEl.nextElementSibling.textContent) texts.push(cbEl.nextElementSibling.textContent);
+
+    return texts.join(' ').toLowerCase().replace(/\s+/g, ' ').trim();
+  }
+
+  function handleCheckboxGroups(container, profile) {
+    const prof = profile || activeProfile;
+    if (!container || !prof) return 0;
+    let count = 0;
+
+    const groups = container.querySelectorAll('fieldset, [role="group"], .ia-Questions-item, div[class*="Question"], div[class*="FormGroup"]');
+    const processedCheckboxes = new Set();
+
+    groups.forEach(group => {
+      if (window.SpeedFillMatcher?.isInsideExcludedContainer(group)) return;
+
+      const checkboxes = Array.from(group.querySelectorAll('input[type="checkbox"]'));
+      if (checkboxes.length === 0) return;
+
+      checkboxes.forEach(cb => processedCheckboxes.add(cb));
+
+      // If user is focused on or has edited any checkbox in this group, skip
+      if (checkboxes.some(cb => document.activeElement === cb || cb.dataset.speedfillUserEdited === 'true')) return;
+
+      // If any checkbox is ALREADY checked in this group, question is answered
+      if (checkboxes.some(cb => cb.checked)) return;
+
+      let questionText = '';
+      const header = group.querySelector('legend, label, [class*="label" i]:not([class*="error" i]), [class*="title" i], [class*="header" i], [class*="question" i], h1, h2, h3, h4');
+      if (header && !window.SpeedFillMatcher?.isErrorOrAlertElement?.(header)) {
+        questionText = header.textContent.toLowerCase().trim();
+      }
+
+      // 1. Shift Availability / Schedule Questions
+      const isShiftQuestion = questionText.includes('shift') || questionText.includes('schedule') ||
+                              questionText.includes('availability') || questionText.includes('hours') ||
+                              checkboxes.some(cb => getCheckboxLabelText(cb, group).includes('shift'));
+
+      if (isShiftQuestion) {
+        let matchedShift = false;
+        if (prof.screening && Array.isArray(prof.screening)) {
+          for (const item of prof.screening) {
+            if (!item.keywords || !item.answer) continue;
+            const kws = item.keywords.toLowerCase().split(/[,/|]/).map(k => k.trim());
+            if (kws.some(kw => kw && (questionText.includes(kw) || kw.includes('shift')))) {
+              const ansLower = item.answer.toLowerCase();
+              checkboxes.forEach(cb => {
+                const label = getCheckboxLabelText(cb, group);
+                if (label && (ansLower.includes(label) || label.includes(ansLower) || ansLower.includes('yes') || ansLower.includes('any') || ansLower.includes('all') || ansLower.includes('flexible'))) {
+                  if (window.SpeedFillMatcher?.setNativeCheckboxRadio) {
+                    window.SpeedFillMatcher.setNativeCheckboxRadio(cb, true);
+                  } else {
+                    cb.click();
+                  }
+                  count++;
+                  matchedShift = true;
+                }
+              });
+              if (matchedShift) break;
+            }
+          }
+        }
+
+        if (!matchedShift) {
+          checkboxes.forEach(cb => {
+            const label = getCheckboxLabelText(cb, group);
+            if (label.includes('shift') || label.includes('day') || label.includes('night') || label.includes('morning') || label.includes('rotating') || label.includes('flexible') || checkboxes.length === 1) {
+              if (window.SpeedFillMatcher?.setNativeCheckboxRadio) {
+                window.SpeedFillMatcher.setNativeCheckboxRadio(cb, true);
+              } else {
+                cb.click();
+              }
+              count++;
+              matchedShift = true;
+            }
+          });
+
+          if (!matchedShift && checkboxes.length > 0) {
+            const firstCb = checkboxes[0];
+            if (window.SpeedFillMatcher?.setNativeCheckboxRadio) {
+              window.SpeedFillMatcher.setNativeCheckboxRadio(firstCb, true);
+            } else {
+              firstCb.click();
+            }
+            count++;
+          }
+        }
+        return;
+      }
+
+      // 2. Agreements, Declarations, Consents, Terms
+      const isAgreement = questionText.includes('agree') || questionText.includes('acknowledge') ||
+                          questionText.includes('consent') || questionText.includes('certif') ||
+                          questionText.includes('confirm') || questionText.includes('declaration') ||
+                          checkboxes.some(cb => {
+                            const l = getCheckboxLabelText(cb, group);
+                            return l.includes('agree') || l.includes('acknowledge') || l.includes('certif') || l.includes('consent') || l.includes('confirm');
+                          });
+
+      if (isAgreement) {
+        checkboxes.forEach(cb => {
+          if (window.SpeedFillMatcher?.setNativeCheckboxRadio) {
+            window.SpeedFillMatcher.setNativeCheckboxRadio(cb, true);
+          } else {
+            cb.click();
+          }
+          count++;
+        });
+        return;
+      }
+
+      // 3. Screening QA Bank keywords
+      if (prof.screening && Array.isArray(prof.screening)) {
+        let matched = false;
+        for (const item of prof.screening) {
+          if (!item.keywords || !item.answer) continue;
+          const kws = item.keywords.toLowerCase().split(/[,/|]/).map(k => k.trim());
+          if (kws.some(kw => kw && questionText.includes(kw))) {
+            const ansLower = item.answer.toLowerCase();
+            checkboxes.forEach(cb => {
+              const label = getCheckboxLabelText(cb, group);
+              if (label && (ansLower.includes(label) || label.includes(ansLower) || ansLower.includes('yes'))) {
+                if (window.SpeedFillMatcher?.setNativeCheckboxRadio) {
+                  window.SpeedFillMatcher.setNativeCheckboxRadio(cb, true);
+                } else {
+                  cb.click();
+                }
+                count++;
+                matched = true;
+              }
+            });
+            if (matched) break;
+          }
+        }
+        if (matched) return;
+      }
+
+      // 4. Fallback for required checkbox group if error is visible (e.g. "Choose an option to continue")
+      const groupText = (group.textContent || '').toLowerCase();
+      const hasError = groupText.includes('choose an option') || groupText.includes('to continue') || group.querySelector('[class*="error" i], [role="alert" i]');
+      if (hasError && !checkboxes.some(cb => cb.checked) && checkboxes.length > 0) {
+        const firstCb = checkboxes[0];
+        if (window.SpeedFillMatcher?.setNativeCheckboxRadio) {
+          window.SpeedFillMatcher.setNativeCheckboxRadio(firstCb, true);
+        } else {
+          firstCb.click();
+        }
+        count++;
+      }
+    });
+
+    // Also check standalone checkboxes not in groups
+    const standaloneCheckboxes = Array.from(container.querySelectorAll('input[type="checkbox"]'))
+      .filter(cb => !processedCheckboxes.has(cb) && !cb.checked);
+
+    standaloneCheckboxes.forEach(cb => {
+      if (window.SpeedFillMatcher?.isInsideExcludedContainer(cb)) return;
+      if (document.activeElement === cb || cb.dataset.speedfillUserEdited === 'true') return;
+
+      const label = getCheckboxLabelText(cb, container);
+      if (label.includes('agree') || label.includes('acknowledge') || label.includes('certif') || label.includes('consent') || label.includes('confirm') || label.includes('authorized')) {
+        if (window.SpeedFillMatcher?.setNativeCheckboxRadio) {
+          window.SpeedFillMatcher.setNativeCheckboxRadio(cb, true);
+        } else {
+          cb.click();
+        }
+        count++;
+      }
+    });
+
+    return count;
+  }
+
   /**
    * Handle "Add a resume" step:
    * 1. Detects selectable resume cards (PDF/Doc/Uploaded) and selects user's target resume.
@@ -328,8 +513,8 @@
     const appContainer = containerArg || window.SpeedFillMatcher?.getAppContainer() || document.querySelector('[data-testid="ia-container"], #ia-container, div[role="dialog"]');
     if (!appContainer) return false;
 
-    // 🚨 PHYSICAL GUARD: If there are radio buttons, text areas, or dropdowns, this is a Q&A page. Abort!
-    const hasQAElements = appContainer.querySelector('input[type="radio"], textarea, select, .ia-Questions');
+    // 🚨 PHYSICAL GUARD: If there are radio buttons, checkboxes, text areas, or dropdowns, this is a Q&A page. Abort!
+    const hasQAElements = appContainer.querySelector('input[type="radio"], input[type="checkbox"], textarea, select, .ia-Questions');
     if (hasQAElements) {
       return false;
     }
@@ -407,9 +592,9 @@
 
     let unmatchedCount = 0;
 
-    // 🛡️ GLOBAL TYPING GUARD: Pause if user is typing OR interacting with an input
+    // 🛡️ GLOBAL TYPING GUARD: Pause if user is actively typing in an input or textarea
     const activeEl = document.activeElement;
-    if (activeEl && ['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON'].includes(activeEl.tagName) && appContainer.contains(activeEl)) {
+    if (activeEl && ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName) && appContainer.contains(activeEl)) {
       unmatchedCount++;
     }
 
@@ -458,6 +643,38 @@
           container.classList.add('speedfill-warning');
         } else {
           container.classList.remove('speedfill-warning');
+        }
+      }
+    });
+
+    // 4. Checkbox Groups
+    const checkboxContainers = appContainer.querySelectorAll('fieldset, [role="group"], .ia-Questions-item, div[class*="Question"]');
+    checkboxContainers.forEach(group => {
+      if (window.SpeedFillMatcher?.isInsideExcludedContainer(group)) return;
+
+      const checkboxes = Array.from(group.querySelectorAll('input[type="checkbox"]'));
+      if (checkboxes.length > 0) {
+        if (checkboxes.some(c => window.SpeedFillMatcher?.isNonApplicationInput(c))) return;
+
+        if (checkboxes.some(c => c.checked)) {
+          group.classList.remove('speedfill-warning');
+          return;
+        }
+
+        const groupText = (group.textContent || '').toLowerCase();
+        const isRequired = group.hasAttribute('aria-required') ||
+                           group.querySelector('[aria-required="true"]') ||
+                           groupText.includes('*') ||
+                           groupText.includes('required') ||
+                           groupText.includes('choose an option') ||
+                           groupText.includes('to continue') ||
+                           group.querySelector('[class*="error" i], [role="alert" i]');
+
+        if (isRequired) {
+          unmatchedCount++;
+          group.classList.add('speedfill-warning');
+        } else {
+          group.classList.remove('speedfill-warning');
         }
       }
     });
@@ -710,36 +927,17 @@
     }
   }
 
-  // Handle active user interaction: instantly lock fields from being overwritten
+  // Handle active user interaction: protect specifically focused/edited inputs
   function handleUserInteractionStart(e) {
-    window._speedfillUserInteracting = true;
-    clearTimeout(window._speedfillUserInteractTimer);
-    window._speedfillUserInteractTimer = setTimeout(() => {
-      window._speedfillUserInteracting = false;
-    }, 3000);
-
     const target = e.target;
     if (!target) return;
-
-    if (['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON'].includes(target.tagName) || target.closest('button, [role="button"], [role="gridcell"], [role="option"], [role="dialog"], [class*="calendar"], [class*="picker"]')) {
-      const input = target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT'
-        ? target
-        : target.closest('.ia-Questions-item, [class*="FormGroup"], div[class*="Question"]')?.querySelector('input, textarea, select');
-
-      if (input) {
-        input.dataset.speedfillUserEdited = 'true';
-      }
-      const wrapper = target.closest('.ia-Questions-item, [class*="FormGroup"], div[class*="Question"]');
-      if (wrapper) {
-        wrapper.dataset.speedfillUserEdited = 'true';
-      }
+    if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT') {
+      target.dataset.speedfillUserEdited = 'true';
     }
   }
 
   function handleUserManualInput(e) {
     if (e && !e.isTrusted) return;
-
-    handleUserInteractionStart(e);
 
     const el = e.target;
     if (!el) return;
@@ -748,7 +946,6 @@
       el.dataset.speedfillUserEdited = 'true';
     }
     const wrapper = el.closest('[class*="FormGroup"], .ia-Questions-item, div[class*="Question"]');
-    if (wrapper) wrapper.dataset.speedfillUserEdited = 'true';
 
     if (!window.SpeedFillMatcher?.isSearchInput(el)) {
       if (wrapper && !wrapper.dataset.speedfillSaveInjected) {
@@ -778,18 +975,11 @@
 
     if (appContainer.dataset.speedfillListenersAttached) return;
 
-    // Capture all user interactions immediately at capture phase to lock fields before any mutation occurs
     appContainer.addEventListener('focusin', handleUserInteractionStart, true);
-    appContainer.addEventListener('mousedown', handleUserInteractionStart, true);
-    appContainer.addEventListener('pointerdown', handleUserInteractionStart, true);
-    appContainer.addEventListener('keydown', handleUserInteractionStart, true);
-    document.addEventListener('mousedown', handleUserInteractionStart, true);
-
     appContainer.addEventListener('change', handleUserManualInput);
     appContainer.addEventListener('input', handleUserManualInput);
     appContainer.addEventListener('click', (e) => {
-      handleUserInteractionStart(e);
-      if (e.target && e.target.tagName && (e.target.tagName.toLowerCase() === 'input' || e.target.type === 'radio')) {
+      if (e.target && (e.target.tagName === 'INPUT' || e.target.type === 'radio' || e.target.type === 'checkbox')) {
         setTimeout(() => handleUserManualInput(e), 100);
       }
     });
@@ -819,7 +1009,10 @@
     // 2. Radio button groups
     filledCount += handleRadioGroups(container, prof);
 
-    // 3. Text inputs, email, tel, number, textarea
+    // 3. Checkbox groups (Shifts, Agreements, Eligibility)
+    filledCount += handleCheckboxGroups(container, prof);
+
+    // 4. Text inputs, email, tel, number, textarea
     const inputs = container.querySelectorAll(
       'input[type="text"], input[type="email"], input[type="tel"], input[type="number"], input:not([type]), textarea'
     );
@@ -828,21 +1021,13 @@
       if (input.offsetWidth === 0 && input.offsetHeight === 0) return;
       if (window.SpeedFillMatcher?.isNonApplicationInput(input)) return;
 
-      const wrapper = input.closest('[class*="FormGroup"], .ia-Questions-item, div[class*="Question"]');
-
-      // 🛡️ GUARD 1: User is currently typing, focused, or active anywhere in this input or its parent question group
+      // 🛡️ GUARD 1: User is currently typing, focused, or active in this input
       if (document.activeElement === input) return;
-      if (wrapper && wrapper.contains(document.activeElement)) return;
 
-      // 🛡️ GUARD 2: Field or question group has been edited/touched by user
+      // 🛡️ GUARD 2: Field has been edited/touched by user
       if (input.dataset.speedfillUserEdited === 'true') return;
-      if (wrapper && wrapper.dataset.speedfillUserEdited === 'true') return;
 
-      // 🛡️ GUARD 3: GLOBAL USER INTERACTION LOCK
-      // If user interacted with any form element in the last 3 seconds, pause auto-filling to prevent fighting
-      if (window._speedfillUserInteracting) return;
-
-      // 🛡️ GUARD 4: NEVER OVERWRITE AN ALREADY FILLED FIELD!
+      // 🛡️ GUARD 3: NEVER OVERWRITE AN ALREADY FILLED FIELD!
       // If input already has a non-empty value, DO NOT OVERWRITE IT!
       const currentVal = (input.value !== null && input.value !== undefined) ? String(input.value).trim() : '';
       if (currentVal !== '') {
@@ -853,7 +1038,7 @@
       if (match && match.value) {
         let fillVal = match.value;
 
-        // 🛡️ GUARD 5: Date Field Protection
+        // 🛡️ GUARD 4: Date Field Protection
         // If this is a date field, convert text answers like "Immediate to 15 Days" into a valid date!
         if (isDateField(input)) {
           fillVal = getValidDateForInput(input, fillVal);
@@ -867,18 +1052,14 @@
       }
     });
 
-    // 4. Select dropdowns
+    // 5. Select dropdowns
     const selects = container.querySelectorAll('select');
     selects.forEach(select => {
       if (select.offsetWidth === 0 && select.offsetHeight === 0) return;
       if (window.SpeedFillMatcher?.isNonApplicationInput(select)) return;
 
-      const wrapper = select.closest('[class*="FormGroup"], .ia-Questions-item, div[class*="Question"]');
       if (document.activeElement === select) return;
-      if (wrapper && wrapper.contains(document.activeElement)) return;
       if (select.dataset.speedfillUserEdited === 'true') return;
-      if (wrapper && wrapper.dataset.speedfillUserEdited === 'true') return;
-      if (window._speedfillUserInteracting) return;
 
       // If already has a selected value other than placeholder
       if (select.value && select.value !== '' && select.selectedIndex > 0) {

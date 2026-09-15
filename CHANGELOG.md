@@ -8,6 +8,7 @@ This document serves as the permanent chronological reference for all updates, f
 
 | Version | Date & Timestamp | Type | Key Highlights |
 |---|---|---|---|
+| **`v1.1.6`** | 2026-09-16 00:05 IST | **Checkbox Engine, Salary Matcher & Interaction Unfreeze** | Added full support for checkbox groups (Shift availability like Rotating Shift, agreement/consent boxes, eligibility); eliminated global interaction freeze (`window._speedfillUserInteracting`) that was paralyzing `fillCurrentForm`; filtered out transient validation error spans (`❗ Answer this question to continue.`) from corrupting label matching; expanded salary mappings for current/expected salary textareas with safe fallback. |
 | **`v1.1.5`** | 2026-09-15 23:05 IST | **Anti-Overwrite Guards & Date Picker Fix** | Fixed input re-writing loop on date fields: added non-empty field preservation guard, active user interaction lock (`window._speedfillUserInteracting`), capture-phase listeners on all clicks/focus/datepickers, and automatic date conversion (`DD/MM/YYYY`) for date fields. |
 | **`v1.1.4`** | 2026-09-15 22:30 IST | **Autonomous Wizard & Resume Engine** | Ported proven autonomous form-filler from SpeedFill: handles modern embedded PDF resume preview with CV options, auto-advances when questions = 0, injects 1-click `💾 Save to SpeedFill` button, fast-polls submit enablement, adds `content.css`, and deduplicates background job submissions. |
 | **`v1.1.3`** | 2026-09-11 16:35 IST | **Location Matcher Upgrade** | Enabled countrywide matching for `targetLocation: "India"` so Indian cities (Bengaluru, Pune, Mumbai, Delhi, etc.) aren't falsely skipped as "Outside Target Location"; added Delhi/NCR/Gurgaon/Noida alias resolution. |
@@ -34,6 +35,23 @@ This document serves as the permanent chronological reference for all updates, f
 ---
 
 ## 🔍 Detailed Version Records
+
+### `v1.1.6` — Checkbox Engine, Salary Matcher & Interaction Unfreeze
+- **Date**: September 16, 2026 (00:05 IST)
+- **Commits**: `fix(filler): v1.1.6 - support checkbox groups, fix textarea salary matching, and eliminate interaction freeze`
+- **Files Modified**: `scripts/form-filler.js`, `scripts/matcher.js`, `manifest.json`, `CHANGELOG.md`, `walkthrough.md`.
+- **Root Cause Solved:**
+  - In `v1.1.5`, a heavy-handed global user interaction freeze (`window._speedfillUserInteracting` with a 3-second lock on document `mousedown`) was introduced. Because Indeed's entire application wizard has `role="dialog"`, ANY click (including clicking "Continue" from the previous step) stamped question groups with `dataset.speedfillUserEdited = 'true'` and set `_speedfillUserInteracting = true`. When the new step loaded, `fillCurrentForm` immediately aborted, leaving all textareas (such as `Please share your current salary *` and `Please share your expected salary *`) completely empty.
+  - Furthermore, Indeed error spans (`❗ Answer this question to continue.` / `❗ Choose an option to continue.`) were queried as fallbacks in `getElementLabelText`, polluting field label detection and corrupting matching against the profile and screening Q&A bank.
+  - Lastly, `form-filler.js` only supported `input[type="radio"]` and completely lacked support for checkbox groups (`input[type="checkbox"]` like "Shift availability" / "Rotating Shift", agreements, and terms).
+- **What Was Added / Updated:**
+  1. **🧊 Complete Elimination of Global Interaction Freeze**: Completely removed `window._speedfillUserInteracting` and the document-level `mousedown` listener. Interaction protection is now strictly scoped per input element (`e.target.dataset.speedfillUserEdited = 'true'` on focus/input/change).
+  2. **🛡️ Clean Non-Empty Field Preservation**: An input or textarea is strictly protected by `if (currentVal !== '') return;` and `if (document.activeElement === input) return;`. Empty inputs are freely and cleanly auto-filled without interference, while filled fields and user-edited fields are never overwritten.
+  3. **☑️ Full Checkbox Group Support (`handleCheckboxGroups`)**: Implemented detection and auto-checking for shift availability questions (`Rotating Shift`, `Day Shift`, `Flexible`, etc.), agreement/consent checkboxes (`agree`, `certify`, `acknowledge`), Q&A bank keyword matching, and required fallback selection.
+  4. **⚡ Native Checkbox Setter (`setNativeCheckboxRadio`)**: Added React synthetic event dispatcher for checkboxes and radios in `scripts/matcher.js` (`descriptor.set.call(el, checked)` + `click`, `input`, `change` events).
+  5. **🧹 Validation Error Filtering in Label Detection**: Added `isErrorOrAlertElement` in `scripts/matcher.js`. Strips transient error messages (`❗ Answer this question to continue.`, `Choose an option to continue.`, `.ia-Questions-item-error`, `[role="alert"]`) from label extraction so questions are cleanly matched.
+  6. **💰 Expanded Salary Phrasing & Safe Fallback**: Added explicit compound phrases for current salary (`"please share your current salary"`, `"what is your current salary"`) and expected salary (`"please share your expected salary"`). Added safe fallback to current salary if expected salary is not separately configured in the profile.
+  7. **🚨 Checkbox Group Validation in Advance Checks**: Updated `checkUnmatchedUnfilledFields` to verify required checkbox groups, preventing premature advance before checkboxes are checked.
 
 ### `v1.1.5` — Anti-Overwrite Protection & Smart Datepicker Conversion
 - **Date**: September 15, 2026 (23:05 IST)
