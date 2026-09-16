@@ -8,6 +8,7 @@ This document serves as the permanent chronological reference for all updates, f
 
 | Version | Date & Timestamp | Type | Key Highlights |
 |---|---|---|---|
+| **`v1.1.7`** | 2026-09-16 23:15 IST | **Dynamic Floating Status Pill & Scan Limit Expansion** | Replaced hardcoded `"🎉 Completed 25 jobs!"` in bottom-right corner floating pill with dynamic real-time stats (`Completed X jobs (Y applied, Z saved)`); increased scan safety multiplier from restrictive 3× (150 cards) to 10× (`Math.max(500, maxJobs * 10)`) so sessions with strict filters don't cut off early. |
 | **`v1.1.6`** | 2026-09-16 00:05 IST | **Checkbox Engine, Salary Matcher & Interaction Unfreeze** | Added full support for checkbox groups (Shift availability like Rotating Shift, agreement/consent boxes, eligibility); eliminated global interaction freeze (`window._speedfillUserInteracting`) that was paralyzing `fillCurrentForm`; filtered out transient validation error spans (`❗ Answer this question to continue.`) from corrupting label matching; expanded salary mappings for current/expected salary textareas with safe fallback. |
 | **`v1.1.5`** | 2026-09-15 23:05 IST | **Anti-Overwrite Guards & Date Picker Fix** | Fixed input re-writing loop on date fields: added non-empty field preservation guard, active user interaction lock (`window._speedfillUserInteracting`), capture-phase listeners on all clicks/focus/datepickers, and automatic date conversion (`DD/MM/YYYY`) for date fields. |
 | **`v1.1.4`** | 2026-09-15 22:30 IST | **Autonomous Wizard & Resume Engine** | Ported proven autonomous form-filler from SpeedFill: handles modern embedded PDF resume preview with CV options, auto-advances when questions = 0, injects 1-click `💾 Save to SpeedFill` button, fast-polls submit enablement, adds `content.css`, and deduplicates background job submissions. |
@@ -35,6 +36,18 @@ This document serves as the permanent chronological reference for all updates, f
 ---
 
 ## 🔍 Detailed Version Records
+
+### `v1.1.7` — Dynamic Floating Status Pill & Scan Limit Expansion
+- **Date**: September 16, 2026 (23:15 IST)
+- **Commits**: `fix(applier): v1.1.7 - dynamic floating pill stats and expand scan limit ceiling`
+- **Files Modified**: `scripts/applier.js`, `manifest.json`, `CHANGELOG.md`, `walkthrough.md`.
+- **Root Cause Solved:**
+  - In `scripts/applier.js` line 745, the completion notification on the floating corner pill was hardcoded as `'🎉 Completed 25 jobs!'` rather than dynamically reading the actual processed job count. Regardless of whether 5, 17, or 50 jobs were processed, it always displayed "Completed 25 jobs!".
+  - In `scripts/applier.js` line 742, an internal safety condition `currentStats.scanned >= (maxJobs * 3)` prematurely stopped the crawler when total scanned jobs reached 150 (3 × 50). Because Indeed jobs often require >1 year experience or get skipped by filters, scanning only 150 cards yielded only 17 processed jobs before stopping.
+- **What Was Added / Updated:**
+  1. **📊 Dynamic Floating Pill Text**: `updateFloatingPill` now displays exact live counts: `🎉 Completed ${totalProcessed} jobs (${currentStats.applied} applied, ${currentStats.saved} saved)!` upon reaching target goals, and `🏁 Finished: ...` if the scan limit or end of pages is reached.
+  2. **🚀 Expanded Scan Safety Ceiling**: Upgraded the scan multiplier from restrictive 3× (150 cards) to 10× (`Math.max(500, maxJobs * 10)`) or `settings.maxScannedJobs`, allowing sessions with strict filters to comfortably reach user-defined targets (e.g. 50 jobs) without premature cut-off.
+  3. **🎯 Distinct Goal vs. Scan Limit Logging**: Differentiated session completion logs between `🎯 Session goal reached (${totalProcessed}/${maxJobs} jobs processed)` and `🏁 Scan limit reached (${currentStats.scanned} scanned, ${totalProcessed} processed)`.
 
 ### `v1.1.6` — Checkbox Engine, Salary Matcher & Interaction Unfreeze
 - **Date**: September 16, 2026 (00:05 IST)

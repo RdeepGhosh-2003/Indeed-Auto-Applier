@@ -738,11 +738,17 @@
         const currentData = await chrome.storage.local.get(['autoApplySession']);
         const currentStats = currentData.autoApplySession?.stats || { scanned: 0, applied: 0, saved: 0, skipped: 0 };
         const totalProcessed = (currentStats.applied || 0) + (currentStats.saved || 0);
+        const maxScanCeiling = settings.maxScannedJobs || Math.max(500, maxJobs * 10);
 
-        if (totalProcessed >= maxJobs || currentStats.scanned >= (maxJobs * 3)) {
-          log(`🎯 Session goal reached (${totalProcessed} jobs processed).`, 'success');
+        if (totalProcessed >= maxJobs) {
+          log(`🎯 Session goal reached (${totalProcessed}/${maxJobs} jobs processed).`, 'success');
           chrome.runtime.sendMessage({ action: 'SESSION_COMPLETED', summary: currentStats }).catch(() => {});
-          updateFloatingPill('🎉 Completed 25 jobs!', true);
+          updateFloatingPill(`🎉 Completed ${totalProcessed} jobs (${currentStats.applied || 0} applied, ${currentStats.saved || 0} saved)!`, true);
+          break;
+        } else if (currentStats.scanned >= maxScanCeiling) {
+          log(`🏁 Scan limit reached (${currentStats.scanned} scanned, ${totalProcessed} processed).`, 'warning');
+          chrome.runtime.sendMessage({ action: 'SESSION_COMPLETED', summary: currentStats }).catch(() => {});
+          updateFloatingPill(`🏁 Finished: ${totalProcessed} jobs (${currentStats.applied || 0} applied, ${currentStats.saved || 0} saved)!`, true);
           break;
         }
 
@@ -809,7 +815,10 @@
         if (!hasNext) {
           log('No further pages found for current search query.', 'info');
           const finalData = await chrome.storage.local.get(['autoApplySession']);
-          chrome.runtime.sendMessage({ action: 'QUERY_RESULTS_FINISHED', summary: finalData.autoApplySession?.stats }).catch(() => {});
+          const finalStats = finalData.autoApplySession?.stats || currentStats;
+          const finalProcessed = (finalStats.applied || 0) + (finalStats.saved || 0);
+          updateFloatingPill(`🏁 Finished: ${finalProcessed} jobs (${finalStats.applied || 0} applied, ${finalStats.saved || 0} saved)!`, true);
+          chrome.runtime.sendMessage({ action: 'QUERY_RESULTS_FINISHED', summary: finalStats }).catch(() => {});
           break;
         }
       }
