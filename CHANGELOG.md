@@ -8,6 +8,7 @@ This document serves as the permanent chronological reference for all updates, f
 
 | Version | Date & Timestamp | Type | Key Highlights |
 |---|---|---|---|
+| **`v1.2.0`** | 2026-09-17 12:55 IST | **Unified Multi-Role Search (Exact As Typed, No "OR")** | Updated search query engine to send the user's full target query (e.g. `Data Analyst, MIS Analyst, MIS Executive`) directly to Indeed without splitting or injecting boolean `OR`. Indeed's search bar shows all roles simultaneously exactly as entered, and the crawler searches and processes jobs across all roles in a single unified feed. |
 | **`v1.1.9`** | 2026-09-17 12:05 IST | **Sequential Multi-Role Rotation (No "OR")** | Completely removed boolean `OR` from Indeed search queries. Implemented sequential multi-role rotation: Indeed's search box cleanly displays one exact role at a time (`Data Analyst`, then `MIS Analyst`, then `MIS Executive`), dynamically splits the session quota evenly across roles, automatically navigates to the next role when quota or page limit is reached, and finishes cleanly upon total target completion. |
 | **`v1.1.8`** | 2026-09-17 11:40 IST | **Multi-Role Boolean OR Search Query Fix** | Fixed search query generation for multi-role targets: comma/semicolon separated job roles (e.g. `Data Analyst, MIS Analyst, MIS Executive`) are now automatically combined with boolean `OR` (`Data Analyst OR MIS Analyst OR MIS Executive`), ensuring Indeed searches and displays all requested roles simultaneously in a single unified search feed. |
 | **`v1.1.7`** | 2026-09-16 23:15 IST | **Dynamic Floating Status Pill & Scan Limit Expansion** | Replaced hardcoded `"🎉 Completed 25 jobs!"` in bottom-right corner floating pill with dynamic real-time stats (`Completed X jobs (Y applied, Z saved)`); increased scan safety multiplier from restrictive 3× (150 cards) to 10× (`Math.max(500, maxJobs * 10)`) so sessions with strict filters don't cut off early. |
@@ -38,6 +39,19 @@ This document serves as the permanent chronological reference for all updates, f
 ---
 
 ## 🔍 Detailed Version Records
+
+### `v1.2.0` — Unified Multi-Role Search (Exact As Typed, No "OR")
+- **Date**: September 17, 2026 (12:55 IST)
+- **Commits**: `fix(search): v1.2.0 - search all target roles simultaneously without OR or splitting`
+- **Files Modified**: `scripts/background.js`, `scripts/applier.js`, `manifest.json`, `CHANGELOG.md`, `walkthrough.md`.
+- **Root Cause Solved:**
+  - The extension was previously splitting comma-separated queries into a queue and sending only the first element (`queryQueue[0]`) to Indeed, causing only 1 role (`Data Analyst`) to show in Indeed's search bar.
+  - An earlier attempt to format the query injected uppercase boolean `OR` (`Data Analyst OR MIS Analyst OR MIS Executive`), which the user rejected.
+  - The user explicitly requested: **"Search all 3 at once without 'OR'"**.
+- **What Was Added / Updated:**
+  1. **🎯 Exact Search Query Transmission**: The extension now takes the entire "Target Job Title / Keywords" input (e.g. `Data Analyst, MIS Analyst, MIS Executive`) and directly encodes and transmits it to Indeed's search URL without splitting, truncating, or modifying with `OR`.
+  2. **🔍 Authentic Multi-Role Search Bar Display**: Indeed's search input `#text-input-what` now displays the user's exact input (`Data Analyst, MIS Analyst, MIS Executive`) cleanly and all at once.
+  3. **⚡ Seamless Unified Crawler Loop**: The crawler processes the combined search results feed naturally, evaluating matching jobs and auto-applying up to the target job limit (`maxJobs`) with real-time stats and dynamic floating status pill.
 
 ### `v1.1.9` — Sequential Multi-Role Rotation (No "OR" in Search Bar)
 - **Date**: September 17, 2026 (12:05 IST)

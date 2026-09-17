@@ -232,14 +232,9 @@ async function handleStartAutoApply(customSettings) {
   const profile = data.userProfile || {};
   const settings = Object.assign({}, profile.autoApplierSettings || {}, data.autoApplierSettings || {}, customSettings || {});
 
-  const rawQuery = settings.targetJobQuery || profile.work?.targetRole?.jobTitle || 'MIS Analyst';
-  const queryQueue = rawQuery.split(/[,;]/).map(q => q.trim()).filter(q => q.length > 0);
-  if (queryQueue.length === 0) queryQueue.push('MIS Analyst');
-
-  const currentQueryIndex = 0;
-  const currentQuery = queryQueue[currentQueryIndex];
-  const query = encodeURIComponent(currentQuery);
-  const loc = encodeURIComponent(settings.targetLocation || profile.work?.targetRole?.targetLocation || 'Bangalore, Karnataka');
+  const rawQuery = (settings.targetJobQuery || profile.work?.targetRole?.jobTitle || 'Data Analyst').trim();
+  const query = encodeURIComponent(rawQuery);
+  const loc = encodeURIComponent(settings.targetLocation || profile.work?.targetRole?.targetLocation || 'India');
 
   // Date posted filter: 'fromage=1' for Last 24 hours, sorted by date (newest first)
   let searchUrl = `https://in.indeed.com/jobs?q=${query}&l=${loc}&fromage=1&sort=date`;
@@ -250,10 +245,7 @@ async function handleStartAutoApply(customSettings) {
     isRunning: true,
     startTime: Date.now(),
     settings: settings,
-    queryQueue: queryQueue,
-    currentQueryIndex: currentQueryIndex,
-    roleStartProcessed: 0,
-    roleStartScanned: 0,
+    targetQuery: rawQuery,
     stats: { scanned: 0, applied: 0, saved: 0, skipped: 0 },
     skipReasons: { blacklist: 0, location: 0, salary: 0, experience: 0, senior: 0, company: 0, easy_apply: 0, unrecognized: 0 },
     processedJks: []
@@ -282,10 +274,7 @@ async function handleStartAutoApply(customSettings) {
     analyticsHistory: history
   });
 
-  const rolesLabel = queryQueue.length > 1
-    ? `"${currentQuery}" (Role 1/${queryQueue.length} in queue: [${queryQueue.join(', ')}])`
-    : `"${currentQuery}"`;
-  await appendSessionLog(`🚀 Auto-Apply session started for ${rolesLabel} in "${settings.targetLocation || 'India'}" (Filter: Last 24 Hours)`, 'info');
+  await appendSessionLog(`🚀 Auto-Apply session started for "${rawQuery}" in "${settings.targetLocation || 'India'}" (Filter: Last 24 Hours)`, 'info');
 
   const tabs = await chrome.tabs.query({ url: ['https://*.indeed.com/jobs*', 'https://indeed.com/jobs*'] });
   let targetTab;
@@ -318,7 +307,7 @@ async function handleStopAutoApply() {
       date: getLocalDateKey(new Date(session.startTime)),
       startTime: session.startTime,
       endTime: Date.now(),
-      query: (session.queryQueue && session.queryQueue.length > 1) ? session.queryQueue.join(', ') : (session.settings?.targetJobQuery || 'Job Search'),
+      query: session.targetQuery || session.settings?.targetJobQuery || 'Job Search',
       location: session.settings?.targetLocation || '',
       maxJobs: session.settings?.maxJobsPerSession || 25,
       stats: { ...(session.stats || { scanned: 0, applied: 0, saved: 0, skipped: 0 }) },
@@ -460,7 +449,7 @@ async function handleSessionCompleted(summary = {}) {
       date: getLocalDateKey(new Date(session.startTime)),
       startTime: session.startTime,
       endTime: Date.now(),
-      query: (session.queryQueue && session.queryQueue.length > 1) ? session.queryQueue.join(', ') : (session.settings?.targetJobQuery || 'Job Search'),
+      query: session.targetQuery || session.settings?.targetJobQuery || 'Job Search',
       location: session.settings?.targetLocation || '',
       maxJobs: session.settings?.maxJobsPerSession || 25,
       stats: {
