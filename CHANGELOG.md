@@ -8,6 +8,7 @@ This document serves as the permanent chronological reference for all updates, f
 
 | Version | Date & Timestamp | Type | Key Highlights |
 |---|---|---|---|
+| **`v1.1.8`** | 2026-09-17 11:40 IST | **Multi-Role Boolean OR Search Query Fix** | Fixed search query generation for multi-role targets: comma/semicolon separated job roles (e.g. `Data Analyst, MIS Analyst, MIS Executive`) are now automatically combined with boolean `OR` (`Data Analyst OR MIS Analyst OR MIS Executive`), ensuring Indeed searches and displays all requested roles simultaneously in a single unified search feed. |
 | **`v1.1.7`** | 2026-09-16 23:15 IST | **Dynamic Floating Status Pill & Scan Limit Expansion** | Replaced hardcoded `"🎉 Completed 25 jobs!"` in bottom-right corner floating pill with dynamic real-time stats (`Completed X jobs (Y applied, Z saved)`); increased scan safety multiplier from restrictive 3× (150 cards) to 10× (`Math.max(500, maxJobs * 10)`) so sessions with strict filters don't cut off early. |
 | **`v1.1.6`** | 2026-09-16 00:05 IST | **Checkbox Engine, Salary Matcher & Interaction Unfreeze** | Added full support for checkbox groups (Shift availability like Rotating Shift, agreement/consent boxes, eligibility); eliminated global interaction freeze (`window._speedfillUserInteracting`) that was paralyzing `fillCurrentForm`; filtered out transient validation error spans (`❗ Answer this question to continue.`) from corrupting label matching; expanded salary mappings for current/expected salary textareas with safe fallback. |
 | **`v1.1.5`** | 2026-09-15 23:05 IST | **Anti-Overwrite Guards & Date Picker Fix** | Fixed input re-writing loop on date fields: added non-empty field preservation guard, active user interaction lock (`window._speedfillUserInteracting`), capture-phase listeners on all clicks/focus/datepickers, and automatic date conversion (`DD/MM/YYYY`) for date fields. |
@@ -36,6 +37,18 @@ This document serves as the permanent chronological reference for all updates, f
 ---
 
 ## 🔍 Detailed Version Records
+
+### `v1.1.8` — Multi-Role Boolean OR Search Query Fix
+- **Date**: September 17, 2026 (11:40 IST)
+- **Commits**: `fix(search): v1.1.8 - format multi-role targets with boolean OR for unified Indeed search`
+- **Files Modified**: `scripts/background.js`, `manifest.json`, `CHANGELOG.md`, `walkthrough.md`.
+- **Root Cause Solved:**
+  - When users entered multiple comma-separated job roles in "Search Target" (e.g. `Data Analyst, MIS Analyst, MIS Executive`), `handleStartAutoApply` split the string into a queue and sliced off everything after the first comma, passing ONLY `queryQueue[0]` (`"Data Analyst"`) to Indeed in the search URL `?q=Data%20Analyst`.
+  - On Indeed, the top search bar only showed the first role (`Data Analyst`), leaving the other roles completely unsearched. Furthermore, because common roles like "Data Analyst" have 50+ pages of results, the queue never advanced to the remaining roles before the session target was hit.
+- **What Was Added / Updated:**
+  1. **🔍 Boolean OR Query Formatter (`formatIndeedSearchQuery`)**: Comma/semicolon separated role titles (e.g. `Data Analyst, MIS Analyst, MIS Executive`) are now automatically combined with boolean `OR` (`Data Analyst OR MIS Analyst OR MIS Executive`).
+  2. **🌐 Unified Simultaneous Search on Indeed**: The generated search URL now passes all roles combined via boolean `OR` to Indeed's search engine (`?q=Data%20Analyst%20OR%20MIS%20Analyst%20OR%20MIS%20Executive`). Indeed's search bar visibly shows all roles, and Indeed's results feed immediately serves jobs matching any of the specified roles in a single unified session.
+  3. **📋 Clear Session Logging**: Logs the full search query and role breakdown at session startup: `🚀 Auto-Apply session started for "Data Analyst OR MIS Analyst OR MIS Executive" (3 roles: Data Analyst, MIS Analyst, MIS Executive) in "India"`.
 
 ### `v1.1.7` — Dynamic Floating Status Pill & Scan Limit Expansion
 - **Date**: September 16, 2026 (23:15 IST)

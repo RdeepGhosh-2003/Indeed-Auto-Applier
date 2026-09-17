@@ -226,6 +226,20 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 });
 
+// Format Indeed search query supporting multiple comma-separated roles with boolean OR
+function formatIndeedSearchQuery(rawQuery) {
+  if (!rawQuery) return 'MIS Analyst';
+  const trimmed = rawQuery.trim();
+  if (/\bOR\b/i.test(trimmed)) {
+    return trimmed;
+  }
+  const parts = trimmed.split(/[,;]/).map(p => p.trim()).filter(p => p.length > 0);
+  if (parts.length <= 1) {
+    return parts[0] || 'MIS Analyst';
+  }
+  return parts.join(' OR ');
+}
+
 // Start auto apply handler
 async function handleStartAutoApply(customSettings) {
   const data = await chrome.storage.local.get(['userProfile', 'autoApplierSettings', 'analyticsHistory']);
@@ -236,9 +250,10 @@ async function handleStartAutoApply(customSettings) {
   const queryQueue = rawQuery.split(/[,;]/).map(q => q.trim()).filter(q => q.length > 0);
   if (queryQueue.length === 0) queryQueue.push('MIS Analyst');
 
+  const formattedQuery = formatIndeedSearchQuery(rawQuery);
   const currentQueryIndex = 0;
-  const currentQuery = queryQueue[currentQueryIndex];
-  const query = encodeURIComponent(currentQuery);
+  const currentQuery = formattedQuery;
+  const query = encodeURIComponent(formattedQuery);
   const loc = encodeURIComponent(settings.targetLocation || profile.work?.targetRole?.targetLocation || 'Bangalore, Karnataka');
 
   // Date posted filter: 'fromage=1' for Last 24 hours, sorted by date (newest first)
@@ -251,6 +266,7 @@ async function handleStartAutoApply(customSettings) {
     startTime: Date.now(),
     settings: settings,
     queryQueue: queryQueue,
+    formattedQuery: formattedQuery,
     currentQueryIndex: currentQueryIndex,
     stats: { scanned: 0, applied: 0, saved: 0, skipped: 0 },
     skipReasons: { blacklist: 0, location: 0, salary: 0, experience: 0, senior: 0, company: 0, easy_apply: 0, unrecognized: 0 },
@@ -280,8 +296,10 @@ async function handleStartAutoApply(customSettings) {
     analyticsHistory: history
   });
 
-  const queueLabel = queryQueue.length > 1 ? `role [1/${queryQueue.length}: "${currentQuery}"] (Queue: ${queryQueue.join(', ')})` : `"${currentQuery}"`;
-  await appendSessionLog(`🚀 Auto-Apply session started for ${queueLabel} in "${settings.targetLocation || 'Bangalore'}" (Filter: Last 24 Hours)`, 'info');
+  const rolesLabel = queryQueue.length > 1
+    ? `"${formattedQuery}" (${queryQueue.length} roles: ${queryQueue.join(', ')})`
+    : `"${formattedQuery}"`;
+  await appendSessionLog(`🚀 Auto-Apply session started for ${rolesLabel} in "${settings.targetLocation || 'India'}" (Filter: Last 24 Hours)`, 'info');
 
   const tabs = await chrome.tabs.query({ url: ['https://*.indeed.com/jobs*', 'https://indeed.com/jobs*'] });
   let targetTab;
