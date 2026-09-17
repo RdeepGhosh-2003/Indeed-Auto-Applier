@@ -730,25 +730,65 @@
     try {
       const data = await chrome.storage.local.get(['userProfile', 'autoApplySession']);
       const profile = data.userProfile || {};
-      const session = data.autoApplySession || {};
+      let session = data.autoApplySession || {};
       const settings = session.settings || profile.autoApplierSettings || {};
       const maxJobs = settings.maxJobsPerSession || 25;
+      const queue = session.queryQueue || [];
+      const currentQueryIndex = session.currentQueryIndex || 0;
+      const currentRole = queue[currentQueryIndex] || 'Current Role';
+      const hasMoreRoles = (currentQueryIndex + 1) < queue.length;
+      const rolesCount = queue.length || 1;
+      const roleStartProcessed = session.roleStartProcessed || 0;
+      const roleStartScanned = session.roleStartScanned || 0;
+
+      // Dynamic calculation of quota for this role
+      const jobsRemainingAtRoleStart = Math.max(1, maxJobs - roleStartProcessed);
+      const rolesRemaining = Math.max(1, queue.length - currentQueryIndex);
+      const perRoleGoal = Math.ceil(jobsRemainingAtRoleStart / rolesRemaining);
+      const maxScanCeiling = settings.maxScannedJobs || Math.max(500, maxJobs * 10);
+      const perRoleMaxScan = Math.max(100, Math.ceil(maxScanCeiling / rolesCount));
+
+      log(`Starting Auto-Applier crawler loop for "${currentRole}" [${currentQueryIndex + 1}/${rolesCount}] (Role Goal: ${perRoleGoal}, Overall: ${maxJobs})...`, 'info');
 
       while (!isHalted) {
         const currentData = await chrome.storage.local.get(['autoApplySession']);
-        const currentStats = currentData.autoApplySession?.stats || { scanned: 0, applied: 0, saved: 0, skipped: 0 };
+        session = currentData.autoApplySession || session;
+        const currentStats = session.stats || { scanned: 0, applied: 0, saved: 0, skipped: 0 };
         const totalProcessed = (currentStats.applied || 0) + (currentStats.saved || 0);
-        const maxScanCeiling = settings.maxScannedJobs || Math.max(500, maxJobs * 10);
+        const roleProcessed = totalProcessed - roleStartProcessed;
+        const roleScanned = (currentStats.scanned || 0) - roleStartScanned;
 
+        // 1. Overall session goal reached across all roles
         if (totalProcessed >= maxJobs) {
-          log(`🎯 Session goal reached (${totalProcessed}/${maxJobs} jobs processed).`, 'success');
+          log(`🎯 Session goal reached (${totalProcessed}/${maxJobs} jobs processed across all roles).`, 'success');
           chrome.runtime.sendMessage({ action: 'SESSION_COMPLETED', summary: currentStats }).catch(() => {});
           updateFloatingPill(`🎉 Completed ${totalProcessed} jobs (${currentStats.applied || 0} applied, ${currentStats.saved || 0} saved)!`, true);
           break;
-        } else if (currentStats.scanned >= maxScanCeiling) {
-          log(`🏁 Scan limit reached (${currentStats.scanned} scanned, ${totalProcessed} processed).`, 'warning');
+        }
+
+        // 2. Overall scan ceiling reached
+        if (currentStats.scanned >= maxScanCeiling) {
+          log(`🏁 Overall scan limit reached (${currentStats.scanned} scanned, ${totalProcessed} processed).`, 'warning');
           chrome.runtime.sendMessage({ action: 'SESSION_COMPLETED', summary: currentStats }).catch(() => {});
           updateFloatingPill(`🏁 Finished: ${totalProcessed} jobs (${currentStats.applied || 0} applied, ${currentStats.saved || 0} saved)!`, true);
+          break;
+        }
+
+        // 3. Current role quota reached (and more roles remain in queue)
+        if (hasMoreRoles && roleProcessed >= perRoleGoal) {
+          const nextRole = queue[currentQueryIndex + 1];
+          log(`🎯 Quota reached for role "${currentRole}" (${roleProcessed}/${perRoleGoal} jobs). Rotating to next role [${currentQueryIndex + 2}/${queue.length}: "${nextRole}"]...`, 'success');
+          updateFloatingPill(`🔄 Rotating to: ${nextRole}...`);
+          chrome.runtime.sendMessage({ action: 'QUERY_RESULTS_FINISHED', fromQueryIndex: currentQueryIndex, summary: currentStats }).catch(() => {});
+          break;
+        }
+
+        // 4. Current role scan ceiling reached (and more roles remain in queue)
+        if (hasMoreRoles && roleScanned >= perRoleMaxScan) {
+          const nextRole = queue[currentQueryIndex + 1];
+          log(`⚠️ Scan limit reached for role "${currentRole}" (${roleScanned} scanned). Rotating to next role [${currentQueryIndex + 2}/${queue.length}: "${nextRole}"]...`, 'warning');
+          updateFloatingPill(`🔄 Rotating to: ${nextRole}...`);
+          chrome.runtime.sendMessage({ action: 'QUERY_RESULTS_FINISHED', fromQueryIndex: currentQueryIndex, summary: currentStats }).catch(() => {});
           break;
         }
 
@@ -791,8 +831,14 @@
           }
 
           const freshStats = freshData.autoApplySession?.stats || {};
-          if ((freshStats.applied || 0) + (freshStats.saved || 0) >= maxJobs) {
+          const freshTotal = (freshStats.applied || 0) + (freshStats.saved || 0);
+          if (freshTotal >= maxJobs) {
             isHalted = true;
+            break;
+          }
+
+          const freshRoleProcessed = freshTotal - roleStartProcessed;
+          if (hasMoreRoles && freshRoleProcessed >= perRoleGoal) {
             break;
           }
 
@@ -811,14 +857,40 @@
 
         if (isHalted) break;
 
+        const postCardData = await chrome.storage.local.get(['autoApplySession']);
+        const postStats = postCardData.autoApplySession?.stats || currentStats;
+        const postTotal = (postStats.applied || 0) + (postStats.saved || 0);
+        const postRoleProcessed = postTotal - roleStartProcessed;
+
+        if (postTotal >= maxJobs) {
+          log(`🎯 Session goal reached (${postTotal}/${maxJobs} jobs processed across all roles).`, 'success');
+          chrome.runtime.sendMessage({ action: 'SESSION_COMPLETED', summary: postStats }).catch(() => {});
+          updateFloatingPill(`🎉 Completed ${postTotal} jobs (${postStats.applied || 0} applied, ${postStats.saved || 0} saved)!`, true);
+          break;
+        }
+
+        if (hasMoreRoles && postRoleProcessed >= perRoleGoal) {
+          const nextRole = queue[currentQueryIndex + 1];
+          log(`🎯 Quota reached for role "${currentRole}" (${postRoleProcessed}/${perRoleGoal} jobs). Rotating to next role [${currentQueryIndex + 2}/${queue.length}: "${nextRole}"]...`, 'success');
+          updateFloatingPill(`🔄 Rotating to: ${nextRole}...`);
+          chrome.runtime.sendMessage({ action: 'QUERY_RESULTS_FINISHED', fromQueryIndex: currentQueryIndex, summary: postStats }).catch(() => {});
+          break;
+        }
+
         const hasNext = await navigateToNextPage();
         if (!hasNext) {
-          log('No further pages found for current search query.', 'info');
+          log(`No further pages found for role "${currentRole}".`, 'info');
           const finalData = await chrome.storage.local.get(['autoApplySession']);
-          const finalStats = finalData.autoApplySession?.stats || currentStats;
+          const finalStats = finalData.autoApplySession?.stats || postStats;
           const finalProcessed = (finalStats.applied || 0) + (finalStats.saved || 0);
-          updateFloatingPill(`🏁 Finished: ${finalProcessed} jobs (${finalStats.applied || 0} applied, ${finalStats.saved || 0} saved)!`, true);
-          chrome.runtime.sendMessage({ action: 'QUERY_RESULTS_FINISHED', summary: finalStats }).catch(() => {});
+          if (hasMoreRoles) {
+            const nextRole = queue[currentQueryIndex + 1];
+            log(`Advancing to next role [${currentQueryIndex + 2}/${queue.length}: "${nextRole}"]...`, 'info');
+            updateFloatingPill(`🔄 Rotating to: ${nextRole}...`);
+          } else {
+            updateFloatingPill(`🏁 Finished: ${finalProcessed} jobs (${finalStats.applied || 0} applied, ${finalStats.saved || 0} saved)!`, true);
+          }
+          chrome.runtime.sendMessage({ action: 'QUERY_RESULTS_FINISHED', fromQueryIndex: currentQueryIndex, summary: finalStats }).catch(() => {});
           break;
         }
       }

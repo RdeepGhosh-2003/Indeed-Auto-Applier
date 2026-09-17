@@ -8,6 +8,7 @@ This document serves as the permanent chronological reference for all updates, f
 
 | Version | Date & Timestamp | Type | Key Highlights |
 |---|---|---|---|
+| **`v1.1.9`** | 2026-09-17 12:05 IST | **Sequential Multi-Role Rotation (No "OR")** | Completely removed boolean `OR` from Indeed search queries. Implemented sequential multi-role rotation: Indeed's search box cleanly displays one exact role at a time (`Data Analyst`, then `MIS Analyst`, then `MIS Executive`), dynamically splits the session quota evenly across roles, automatically navigates to the next role when quota or page limit is reached, and finishes cleanly upon total target completion. |
 | **`v1.1.8`** | 2026-09-17 11:40 IST | **Multi-Role Boolean OR Search Query Fix** | Fixed search query generation for multi-role targets: comma/semicolon separated job roles (e.g. `Data Analyst, MIS Analyst, MIS Executive`) are now automatically combined with boolean `OR` (`Data Analyst OR MIS Analyst OR MIS Executive`), ensuring Indeed searches and displays all requested roles simultaneously in a single unified search feed. |
 | **`v1.1.7`** | 2026-09-16 23:15 IST | **Dynamic Floating Status Pill & Scan Limit Expansion** | Replaced hardcoded `"🎉 Completed 25 jobs!"` in bottom-right corner floating pill with dynamic real-time stats (`Completed X jobs (Y applied, Z saved)`); increased scan safety multiplier from restrictive 3× (150 cards) to 10× (`Math.max(500, maxJobs * 10)`) so sessions with strict filters don't cut off early. |
 | **`v1.1.6`** | 2026-09-16 00:05 IST | **Checkbox Engine, Salary Matcher & Interaction Unfreeze** | Added full support for checkbox groups (Shift availability like Rotating Shift, agreement/consent boxes, eligibility); eliminated global interaction freeze (`window._speedfillUserInteracting`) that was paralyzing `fillCurrentForm`; filtered out transient validation error spans (`❗ Answer this question to continue.`) from corrupting label matching; expanded salary mappings for current/expected salary textareas with safe fallback. |
@@ -37,6 +38,22 @@ This document serves as the permanent chronological reference for all updates, f
 ---
 
 ## 🔍 Detailed Version Records
+
+### `v1.1.9` — Sequential Multi-Role Rotation (No "OR" in Search Bar)
+- **Date**: September 17, 2026 (12:05 IST)
+- **Commits**: `fix(search): v1.1.9 - seamless per-role sequential rotation without boolean OR in search bar`
+- **Files Modified**: `scripts/background.js`, `scripts/applier.js`, `manifest.json`, `CHANGELOG.md`, `walkthrough.md`.
+- **Root Cause Solved:**
+  - Formatting multi-role targets with boolean `OR` (`Data Analyst OR MIS Analyst OR MIS Executive`) physically placed literal `"OR"` words into Indeed's search input box (`[ 🔍 Data Analyst OR MIS Analyst OR MIS Executive ]`). This was visually unnatural, clunky, and not what the user intended.
+  - The crawler previously lacked dynamic per-role quota partitioning, meaning it either searched only the first role until quota completion, or forced an artificial `OR` query.
+- **What Was Added / Updated:**
+  1. **🚫 Removed Boolean OR**: Completely eliminated `formatIndeedSearchQuery` and literal `OR` combinations. Indeed's search box now strictly displays clean, authentic single titles (`Data Analyst`, then `MIS Analyst`, then `MIS Executive`).
+  2. **⚖️ Dynamic Sequential Quota Engine**: The session target (`maxJobs`) is dynamically distributed across all entered roles:
+     $$\text{perRoleGoal} = \left\lceil \frac{\text{maxJobs} - \text{totalProcessed}}{\text{rolesRemaining}} \right\rceil$$
+     If an earlier role has limited postings (or exhausts its pages), remaining roles automatically absorb the needed balance to ensure the user's overall goal is met.
+  3. **🔄 Automatic Role Progression**: When a role reaches its quota (`roleProcessed >= perRoleGoal`), runs out of pages (`!hasNext`), or reaches its scan ceiling, the crawler smoothly signals `QUERY_RESULTS_FINISHED` with `fromQueryIndex` protection. The background service worker updates `session.currentQueryIndex` and navigates Indeed to the next clean role URL.
+  4. **💬 Real-Time Corner Pill & Log Stream**: Floating pill dynamically displays `🔄 Rotating to: [Next Role]...`, and the live activity log clearly reports per-role start, quota attainment, and queue advancement.
+  5. **🎯 Unified Completion**: The entire session completes cleanly (`SESSION_COMPLETED`) once the overall target is reached or all queued roles have been exhaustively searched.
 
 ### `v1.1.8` — Multi-Role Boolean OR Search Query Fix
 - **Date**: September 17, 2026 (11:40 IST)

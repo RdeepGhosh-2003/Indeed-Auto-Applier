@@ -201,7 +201,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       sendResponse({ status: 'ignored' });
       return true;
     }
-    handleQueryResultsFinished(request.summary)
+    handleQueryResultsFinished(request.summary, request.fromQueryIndex)
       .then(res => sendResponse(res))
       .catch(err => sendResponse({ success: false, error: err.message }));
     return true;
@@ -226,20 +226,6 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 });
 
-// Format Indeed search query supporting multiple comma-separated roles with boolean OR
-function formatIndeedSearchQuery(rawQuery) {
-  if (!rawQuery) return 'MIS Analyst';
-  const trimmed = rawQuery.trim();
-  if (/\bOR\b/i.test(trimmed)) {
-    return trimmed;
-  }
-  const parts = trimmed.split(/[,;]/).map(p => p.trim()).filter(p => p.length > 0);
-  if (parts.length <= 1) {
-    return parts[0] || 'MIS Analyst';
-  }
-  return parts.join(' OR ');
-}
-
 // Start auto apply handler
 async function handleStartAutoApply(customSettings) {
   const data = await chrome.storage.local.get(['userProfile', 'autoApplierSettings', 'analyticsHistory']);
@@ -250,10 +236,9 @@ async function handleStartAutoApply(customSettings) {
   const queryQueue = rawQuery.split(/[,;]/).map(q => q.trim()).filter(q => q.length > 0);
   if (queryQueue.length === 0) queryQueue.push('MIS Analyst');
 
-  const formattedQuery = formatIndeedSearchQuery(rawQuery);
   const currentQueryIndex = 0;
-  const currentQuery = formattedQuery;
-  const query = encodeURIComponent(formattedQuery);
+  const currentQuery = queryQueue[currentQueryIndex];
+  const query = encodeURIComponent(currentQuery);
   const loc = encodeURIComponent(settings.targetLocation || profile.work?.targetRole?.targetLocation || 'Bangalore, Karnataka');
 
   // Date posted filter: 'fromage=1' for Last 24 hours, sorted by date (newest first)
@@ -266,8 +251,9 @@ async function handleStartAutoApply(customSettings) {
     startTime: Date.now(),
     settings: settings,
     queryQueue: queryQueue,
-    formattedQuery: formattedQuery,
     currentQueryIndex: currentQueryIndex,
+    roleStartProcessed: 0,
+    roleStartScanned: 0,
     stats: { scanned: 0, applied: 0, saved: 0, skipped: 0 },
     skipReasons: { blacklist: 0, location: 0, salary: 0, experience: 0, senior: 0, company: 0, easy_apply: 0, unrecognized: 0 },
     processedJks: []
@@ -297,8 +283,8 @@ async function handleStartAutoApply(customSettings) {
   });
 
   const rolesLabel = queryQueue.length > 1
-    ? `"${formattedQuery}" (${queryQueue.length} roles: ${queryQueue.join(', ')})`
-    : `"${formattedQuery}"`;
+    ? `"${currentQuery}" (Role 1/${queryQueue.length} in queue: [${queryQueue.join(', ')}])`
+    : `"${currentQuery}"`;
   await appendSessionLog(`🚀 Auto-Apply session started for ${rolesLabel} in "${settings.targetLocation || 'India'}" (Filter: Last 24 Hours)`, 'info');
 
   const tabs = await chrome.tabs.query({ url: ['https://*.indeed.com/jobs*', 'https://indeed.com/jobs*'] });
@@ -406,16 +392,24 @@ async function handleJobApplied(job) {
 }
 
 // Query results finished - advance multi-role queue or complete session
-async function handleQueryResultsFinished(summary) {
+async function handleQueryResultsFinished(summary, fromQueryIndex) {
   const data = await chrome.storage.local.get(['autoApplySession']);
   const session = data.autoApplySession;
   if (!session || !session.isRunning) return { completed: true };
+
+  // Prevent duplicate triggers if message was sent for an already-advanced index
+  if (fromQueryIndex !== undefined && fromQueryIndex !== session.currentQueryIndex) {
+    console.warn(`[Background] Ignored stale QUERY_RESULTS_FINISHED from index ${fromQueryIndex} (session index is ${session.currentQueryIndex})`);
+    return { ignored: true };
+  }
 
   const queue = session.queryQueue || [];
   const nextIndex = (session.currentQueryIndex || 0) + 1;
 
   if (nextIndex < queue.length) {
     session.currentQueryIndex = nextIndex;
+    session.roleStartProcessed = (session.stats?.applied || 0) + (session.stats?.saved || 0);
+    session.roleStartScanned = session.stats?.scanned || 0;
     const nextQuery = queue[nextIndex];
     const query = encodeURIComponent(nextQuery);
     const loc = encodeURIComponent(session.settings?.targetLocation || 'Bangalore, Karnataka');
@@ -424,14 +418,28 @@ async function handleQueryResultsFinished(summary) {
     await appendSessionLog(`🔄 Multi-Role Queue: Advancing to next role [${nextIndex + 1}/${queue.length}]: "${nextQuery}"...`, 'info');
     await chrome.storage.local.set({ autoApplySession: session });
 
+    let navigated = false;
     if (session.tabId) {
       try {
         await chrome.tabs.update(session.tabId, { url: searchUrl, active: true });
-        return { advanced: true, query: nextQuery };
+        navigated = true;
       } catch (err) {
-        console.warn('[Background] Failed to navigate session tab to next query:', err);
+        console.warn('[Background] Failed to update session tab:', err);
       }
     }
+
+    if (!navigated) {
+      try {
+        const newTab = await chrome.tabs.create({ url: searchUrl, active: true });
+        session.tabId = newTab.id;
+        await chrome.storage.local.set({ autoApplySession: session });
+        navigated = true;
+      } catch (err) {
+        console.error('[Background] Failed to create new tab for next role:', err);
+      }
+    }
+
+    return { advanced: true, query: nextQuery };
   }
 
   // All queries in queue finished!
