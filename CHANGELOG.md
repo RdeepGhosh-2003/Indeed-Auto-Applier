@@ -8,6 +8,7 @@ This document serves as the permanent chronological reference for all updates, f
 
 | Version | Date & Timestamp | Type | Key Highlights |
 |---|---|---|---|
+| **`v1.2.1`** | 2026-10-01 23:45 IST | **Crawler Tab Lock Auto-Adoption & Unfreeze Fix** | Resolved crawler freeze on `Resuming active auto-apply session on page load...`: prioritized active Indeed tab in `handleStartAutoApply` to eliminate redundant tab spawning; upgraded `CHECK_CRAWLER_TAB` to automatically adopt active tabs if tab ID changes or previous tab closes; added resilient 5s timeout fallback and 3s retry loop to prevent silent crawler lockup. |
 | **`v1.2.0`** | 2026-09-17 12:55 IST | **Unified Multi-Role Search (Exact As Typed, No "OR")** | Updated search query engine to send the user's full target query (e.g. `Data Analyst, MIS Analyst, MIS Executive`) directly to Indeed without splitting or injecting boolean `OR`. Indeed's search bar shows all roles simultaneously exactly as entered, and the crawler searches and processes jobs across all roles in a single unified feed. |
 | **`v1.1.9`** | 2026-09-17 12:05 IST | **Sequential Multi-Role Rotation (No "OR")** | Completely removed boolean `OR` from Indeed search queries. Implemented sequential multi-role rotation: Indeed's search box cleanly displays one exact role at a time (`Data Analyst`, then `MIS Analyst`, then `MIS Executive`), dynamically splits the session quota evenly across roles, automatically navigates to the next role when quota or page limit is reached, and finishes cleanly upon total target completion. |
 | **`v1.1.8`** | 2026-09-17 11:40 IST | **Multi-Role Boolean OR Search Query Fix** | Fixed search query generation for multi-role targets: comma/semicolon separated job roles (e.g. `Data Analyst, MIS Analyst, MIS Executive`) are now automatically combined with boolean `OR` (`Data Analyst OR MIS Analyst OR MIS Executive`), ensuring Indeed searches and displays all requested roles simultaneously in a single unified search feed. |
@@ -39,6 +40,19 @@ This document serves as the permanent chronological reference for all updates, f
 ---
 
 ## 🔍 Detailed Version Records
+
+### `v1.2.1` — Crawler Tab Lock Auto-Adoption & Unfreeze Fix
+- **Date**: October 1, 2026 (23:45 IST)
+- **Commits**: `fix(crawler): v1.2.1 - resilient crawler tab authentication, auto-adoption, and unfreeze loop`
+- **Files Modified**: `scripts/background.js`, `scripts/applier.js`, `manifest.json`, `CHANGELOG.md`, `walkthrough.md`.
+- **Root Cause Solved:**
+  - The crawler froze immediately after page load on `Resuming active auto-apply session on page load...` without scanning any cards (`Scanned: 0`).
+  - Rigid tab-lock validation in `CHECK_CRAWLER_TAB` strictly checked `session.tabId === sender.tab.id`. Because `handleStartAutoApply` previously queried only `/jobs*` URLs, it failed to identify the user's active Indeed tab and spawned a separate tab in the background. The user's active tab was permanently rejected as an unauthorized crawler tab and remained idle forever.
+  - Furthermore, `CHECK_CRAWLER_TAB` in `applier.js` used a restrictive 2.5s timeout. If the MV3 service worker was slow to wake up or the page was heavy, the promise resolved with `isAllowed: false` and silently killed the crawler loop without retrying.
+- **What Was Added / Updated:**
+  1. **🎯 Active Indeed Tab Prioritization**: `handleStartAutoApply` now queries the active tab in the current window first. If the user is already on Indeed, that tab is directly updated and registered as `session.tabId`, eliminating redundant tab creation and ID mismatch.
+  2. **🔄 Self-Healing Tab Auto-Adoption**: Upgraded `CHECK_CRAWLER_TAB` in `background.js`: if an active Indeed tab connects to a running session, the background service worker automatically adopts it as the session crawler tab (even if the tab ID changed or the previous tab was closed).
+  3. **🛡️ Resilient Authentication Timeout & Retry**: Extended timeout in `applier.js` to 5 seconds with a safe fallback to `isAllowed: true` if the service worker takes longer to wake up. Added a 3-second automatic retry loop if another tab is momentarily active, ensuring the crawler never stalls permanently.
 
 ### `v1.2.0` — Unified Multi-Role Search (Exact As Typed, No "OR")
 - **Date**: September 17, 2026 (12:55 IST)

@@ -170,10 +170,58 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 
   if (request.action === 'CHECK_CRAWLER_TAB') {
-    chrome.storage.local.get(['autoApplySession'], (data) => {
+    chrome.storage.local.get(['autoApplySession'], async (data) => {
       const session = data?.autoApplySession;
-      const isAllowed = !!(session?.isRunning && sender.tab && session.tabId === sender.tab.id);
-      sendResponse({ isAllowed, tabId: sender.tab?.id, sessionTabId: session?.tabId });
+      if (!session || !session.isRunning) {
+        sendResponse({ isAllowed: false, reason: 'session_not_running' });
+        return;
+      }
+
+      const senderTabId = sender?.tab?.id;
+      if (!senderTabId) {
+        // Content script without explicit sender.tab: allow if session is running
+        sendResponse({ isAllowed: true });
+        return;
+      }
+
+      // If matches session tabId or no tabId set yet, allow immediately
+      if (!session.tabId || session.tabId === senderTabId) {
+        if (!session.tabId) {
+          session.tabId = senderTabId;
+          await chrome.storage.local.set({ autoApplySession: session });
+        }
+        sendResponse({ isAllowed: true, tabId: senderTabId });
+        return;
+      }
+
+      // If sender tab is currently the active tab in its window, adopt it!
+      if (sender.tab?.active) {
+        console.log(`[Background] Adopting active Indeed tab #${senderTabId} as crawler tab (was #${session.tabId})`);
+        session.tabId = senderTabId;
+        await chrome.storage.local.set({ autoApplySession: session });
+        sendResponse({ isAllowed: true, tabId: senderTabId, adopted: true });
+        return;
+      }
+
+      // Check if previous session tab is still open and valid
+      try {
+        const prevTab = await chrome.tabs.get(session.tabId);
+        if (!prevTab || !prevTab.url || !prevTab.url.includes('indeed.com')) {
+          session.tabId = senderTabId;
+          await chrome.storage.local.set({ autoApplySession: session });
+          sendResponse({ isAllowed: true, tabId: senderTabId, adopted: true });
+          return;
+        }
+      } catch (_) {
+        // Previous tab was closed! Adopt sender tab!
+        session.tabId = senderTabId;
+        await chrome.storage.local.set({ autoApplySession: session });
+        sendResponse({ isAllowed: true, tabId: senderTabId, adopted: true });
+        return;
+      }
+
+      // Another tab is legitimately active
+      sendResponse({ isAllowed: false, tabId: senderTabId, sessionTabId: session.tabId });
     });
     return true;
   }
@@ -239,10 +287,29 @@ async function handleStartAutoApply(customSettings) {
   // Date posted filter: 'fromage=1' for Last 24 hours, sorted by date (newest first)
   let searchUrl = `https://in.indeed.com/jobs?q=${query}&l=${loc}&fromage=1&sort=date`;
 
+  // 1. Find target tab: prioritize currently active tab if on Indeed, then any existing Indeed tab
+  const activeTabs = await chrome.tabs.query({ active: true, currentWindow: true });
+  let targetTab = null;
+  if (activeTabs.length > 0 && activeTabs[0].url && activeTabs[0].url.includes('indeed.com')) {
+    targetTab = activeTabs[0];
+  } else {
+    const existingTabs = await chrome.tabs.query({ url: ['https://*.indeed.com/*', 'https://indeed.com/*'] });
+    if (existingTabs.length > 0) {
+      targetTab = existingTabs[0];
+    }
+  }
+
+  let createdNewTab = false;
+  if (!targetTab) {
+    targetTab = await chrome.tabs.create({ url: searchUrl, active: true });
+    createdNewTab = true;
+  }
+
   const sessionId = 'sess_' + Date.now();
   const session = {
     sessionId: sessionId,
     isRunning: true,
+    tabId: targetTab.id,
     startTime: Date.now(),
     settings: settings,
     targetQuery: rawQuery,
@@ -276,20 +343,12 @@ async function handleStartAutoApply(customSettings) {
 
   await appendSessionLog(`🚀 Auto-Apply session started for "${rawQuery}" in "${settings.targetLocation || 'India'}" (Filter: Last 24 Hours)`, 'info');
 
-  const tabs = await chrome.tabs.query({ url: ['https://*.indeed.com/jobs*', 'https://indeed.com/jobs*'] });
-  let targetTab;
-
-  if (tabs.length > 0) {
-    targetTab = tabs[0];
-    await chrome.tabs.update(targetTab.id, { url: searchUrl, active: true });
-    await appendSessionLog(`Navigating existing Indeed tab #${targetTab.id} to search URL...`, 'info');
-  } else {
-    targetTab = await chrome.tabs.create({ url: searchUrl, active: true });
+  if (createdNewTab) {
     await appendSessionLog(`Opened new Indeed tab #${targetTab.id}...`, 'info');
+  } else {
+    await chrome.tabs.update(targetTab.id, { url: searchUrl, active: true });
+    await appendSessionLog(`Navigating active Indeed tab #${targetTab.id} to search URL...`, 'info');
   }
-
-  session.tabId = targetTab.id;
-  await chrome.storage.local.set({ autoApplySession: session });
 
   return { success: true, tabId: targetTab.id };
 }

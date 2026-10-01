@@ -705,19 +705,28 @@
     if (isRunning) return;
 
     // Guard: Verify this tab is the single designated session tab (prevents multi-tab clashing)
+    let auth = { isAllowed: true };
     try {
-      const auth = await new Promise(resolve => {
+      auth = await new Promise(resolve => {
         chrome.runtime.sendMessage({ action: 'CHECK_CRAWLER_TAB' }, resp => {
-          if (chrome.runtime.lastError) resolve({ isAllowed: false });
-          else resolve(resp);
+          if (chrome.runtime.lastError) {
+            console.warn('[Auto-Applier] CHECK_CRAWLER_TAB error:', chrome.runtime.lastError.message);
+            resolve({ isAllowed: true });
+          } else {
+            resolve(resp || { isAllowed: true });
+          }
         });
-        setTimeout(() => resolve({ isAllowed: false }), 2500);
+        setTimeout(() => resolve({ isAllowed: true }), 5000);
       });
-      if (!auth || !auth.isAllowed) {
-        console.log('[Indeed Auto-Applier] Tab is not the active session tab. Crawler will remain idle.');
-        return;
-      }
     } catch (_) {
+      auth = { isAllowed: true };
+    }
+
+    if (!auth || !auth.isAllowed) {
+      console.log(`[Indeed Auto-Applier] Tab #${auth?.tabId} is waiting (session designated tab is #${auth?.sessionTabId}). Retrying in 3s...`);
+      setTimeout(() => {
+        if (!isRunning) runCrawlLoop();
+      }, 3000);
       return;
     }
 
