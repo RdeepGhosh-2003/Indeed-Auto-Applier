@@ -26,6 +26,7 @@
   }
 
   let isRunning = false;
+  let isStartingCrawl = false;
   let isHalted = false;
   let processedJks = new Set();
 
@@ -313,6 +314,7 @@
     await sleep(400);
 
     while (Date.now() - start < maxWaitMs) {
+      if (isHalted) return null;
       const viewPane = document.querySelector('#jobsearch-ViewjobPaneWrapper, .jobsearch-JobComponent, div[data-testid="jobsearch-ViewjobPaneWrapper"]');
       const desc = document.querySelector('#jobDescriptionText, .jobsearch-jobDescriptionText, [data-testid="jobDescriptionText"]');
 
@@ -523,8 +525,8 @@
     return { success: false, reason: 'max_steps_exceeded' };
   }
 
-  // Process a single job card
-  async function processJobCard(card, profile, settings) {
+  // Process a single job card (always emits scanned: 1 atomically with its outcome)
+  async function processJobCard(card, profile, settings, outcomeTracker = { recorded: false }) {
     if (isHalted) return 'halted';
 
     card.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -540,9 +542,6 @@
       card.style.border = originalBorder;
       return 'already_processed';
     }
-    await persistProcessedJk(jk);
-
-    await sendMessageAsync({ action: 'UPDATE_STATS', delta: { scanned: 1 } });
 
     // Click card to open right-side details
     const clickable = card.querySelector('h2.jobTitle a, a.jcs-JobTitle, a[data-jk], h2 a') || card;
@@ -550,6 +549,22 @@
 
     // Wait for details pane to load
     const descEl = await waitForJobDetails(card, 3500);
+    if (isHalted) {
+      card.style.border = originalBorder;
+      return 'halted';
+    }
+
+    await persistProcessedJk(jk);
+
+    const recordSkip = async (reason) => {
+      outcomeTracker.recorded = true;
+      await sendMessageAsync({ action: 'UPDATE_STATS', delta: { scanned: 1, skipped: 1, reason } });
+    };
+
+    const recordSave = async (jobPayload, applyId = null) => {
+      outcomeTracker.recorded = true;
+      await sendMessageAsync({ action: 'SAVE_JOB', countScanned: true, applyId, job: jobPayload });
+    };
 
     const viewPane = document.querySelector('#jobsearch-ViewjobPaneWrapper, .jobsearch-JobComponent, div[data-testid="jobsearch-ViewjobPaneWrapper"], #vjs-container');
     const scope = viewPane || document;
@@ -580,7 +595,7 @@
       const matchedBlocked = blockedTokens.find(token => compLower.includes(token));
       if (matchedBlocked) {
         log(`⏭️ Skipped: "${jobTitle}" at "${company}" matches blocked company filter ("${matchedBlocked}").`, 'info');
-        await sendMessageAsync({ action: 'UPDATE_STATS', delta: { skipped: 1, reason: 'company' } });
+        await recordSkip('company');
         card.style.border = originalBorder;
         return 'skipped_company';
       }
@@ -608,7 +623,7 @@
 
     if (matchedBlacklist) {
       log(`⏭️ Skipped: "${jobTitle}" matches blacklist keyword "${matchedBlacklist}".`, 'info');
-      await sendMessageAsync({ action: 'UPDATE_STATS', delta: { skipped: 1, reason: 'blacklist' } });
+      await recordSkip('blacklist');
       card.style.border = originalBorder;
       return 'skipped_blacklist';
     }
@@ -640,7 +655,7 @@
 
       if (!isRemote && !isCityMatch) {
         log(`⏭️ Skipped: "${jobTitle}" at "${location}" is outside target location and not Remote.`, 'info');
-        await sendMessageAsync({ action: 'UPDATE_STATS', delta: { skipped: 1, reason: 'location' } });
+        await recordSkip('location');
         card.style.border = originalBorder;
         return 'skipped_location';
       }
@@ -653,7 +668,7 @@
     if (sal) {
       if (sal.maxMonthly < minSalaryFloor) {
         log(`⏭️ Skipped: "${jobTitle}" salary range (₹${sal.minMonthly.toLocaleString()} - ₹${sal.maxMonthly.toLocaleString()}/mo) below ₹${minSalaryFloor.toLocaleString()} floor.`, 'info');
-        await sendMessageAsync({ action: 'UPDATE_STATS', delta: { skipped: 1, reason: 'salary' } });
+        await recordSkip('salary');
         card.style.border = originalBorder;
         return 'skipped_salary';
       }
@@ -666,7 +681,7 @@
     // If experience is explicitly required and exceeds user experience -> SKIP!
     if (reqExp !== null && reqExp > userExp) {
       log(`⏭️ Skipped: "${jobTitle}" requires ${reqExp}+ years of experience (Your profile: ${userExp} yr).`, 'info');
-      await sendMessageAsync({ action: 'UPDATE_STATS', delta: { skipped: 1, reason: 'experience' } });
+      await recordSkip('experience');
       card.style.border = originalBorder;
       return 'skipped_experience';
     }
@@ -674,7 +689,7 @@
     // If experience is unlisted and user explicitly requested to skip
     if (reqExp === null && settings?.unlistedExpAction === 'skip') {
       log(`⏭️ Skipped: "${jobTitle}" has no experience requirement listed (Policy: Skip).`, 'info');
-      await sendMessageAsync({ action: 'UPDATE_STATS', delta: { skipped: 1, reason: 'experience' } });
+      await recordSkip('experience');
       card.style.border = originalBorder;
       return 'skipped_unlisted_exp';
     }
@@ -683,9 +698,14 @@
     if (/\b(senior|sr\.|lead|manager|principal|architect|director|head of)\b/i.test(jobTitle) &&
         !/\b(executive|assistant|junior|jr\.|trainee|associate)\b/i.test(jobTitle)) {
       log(`⏭️ Skipped: "${jobTitle}" is a senior/managerial role.`, 'info');
-      await sendMessageAsync({ action: 'UPDATE_STATS', delta: { skipped: 1, reason: 'senior' } });
+      await recordSkip('senior');
       card.style.border = originalBorder;
       return 'skipped_senior';
+    }
+
+    if (isHalted) {
+      card.style.border = originalBorder;
+      return 'halted';
     }
 
     // 4. Criteria matches! Inspect apply button
@@ -697,10 +717,7 @@
     if (applyInfo.type === 'indeed_apply') {
       if (reqExp === null && settings?.unlistedExpAction === 'save') {
         log(`📋 Experience unlisted: Saving "${jobTitle}" for manual review as configured.`, 'info');
-        await sendMessageAsync({
-          action: 'SAVE_JOB',
-          job: { jk, title: jobTitle, company, location, salary: salaryText, url: jobUrl, reason: 'Unlisted Experience (Manual Review)' }
-        });
+        await recordSave({ jk, title: jobTitle, company, location, salary: salaryText, url: jobUrl, reason: 'Unlisted Experience (Manual Review)' });
         card.style.border = originalBorder;
         return 'saved_unlisted_exp';
       }
@@ -726,12 +743,16 @@
       }
 
       if (result.success) {
+        outcomeTracker.recorded = true;
         if (!result.alreadyRecorded) {
           await sendMessageAsync({
             action: 'JOB_APPLIED',
             job: { jk, title: jobTitle, company, location, salary: salaryText, url: jobUrl, applyUrl: applyInfo.url || '' }
           });
         }
+      } else if (result.reason === 'halted') {
+        card.style.border = originalBorder;
+        return 'halted';
       } else {
         const failDetail = result.reason === 'unresolved_fields' ? 'Unresolved Questions' :
                            result.reason === 'max_steps_exceeded' ? 'Multi-Step Limit' :
@@ -740,18 +761,15 @@
                            (result.reason || 'Manual Review');
         log(`⚠️ Could not auto-complete application for "${jobTitle}" (${failDetail}).`, 'warning');
         log(`📋 Auto-saving to "Saved Jobs" for manual completion so opportunity is not lost!`, 'info');
-        await sendMessageAsync({
-          action: 'SAVE_JOB',
-          job: {
-            jk,
-            title: jobTitle,
-            company,
-            location,
-            salary: salaryText,
-            url: jobUrl,
-            reason: `⚠️ Incomplete: ${failDetail}`
-          }
-        });
+        await recordSave({
+          jk,
+          title: jobTitle,
+          company,
+          location,
+          salary: salaryText,
+          url: jobUrl,
+          reason: `⚠️ Incomplete: ${failDetail}`
+        }, prepRes?.applyId || null);
       }
       card.style.border = originalBorder;
       return result.success ? 'applied' : 'saved_incomplete';
@@ -761,22 +779,19 @@
     if (applyInfo.type === 'company_site') {
       if (settings?.easyApplyOnly) {
         log(`⏭️ Skipped: "${jobTitle}" requires application on external company site (Easy Apply Only mode active).`, 'info');
-        await sendMessageAsync({ action: 'UPDATE_STATS', delta: { skipped: 1, reason: 'easy_apply' } });
+        await recordSkip('easy_apply');
         card.style.border = originalBorder;
         return 'skipped_external';
       }
       log(`📋 Criteria matched! Saving company site job: "${jobTitle}" at "${company}".`, 'info');
-      await sendMessageAsync({
-        action: 'SAVE_JOB',
-        job: { jk, title: jobTitle, company, location, salary: salaryText, url: applyInfo.url || jobUrl, reason: 'Criteria Matched (Company Site)' }
-      });
+      await recordSave({ jk, title: jobTitle, company, location, salary: salaryText, url: applyInfo.url || jobUrl, reason: 'Criteria Matched (Company Site)' });
       card.style.border = originalBorder;
       return 'saved_company_site';
     }
 
     // Subcase C: Unrecognized / expired apply button -> SKIP (do not keep saving unknown jobs)
     log(`⏭️ Skipped: Unrecognized or inactive apply button for "${jobTitle}".`, 'info');
-    await sendMessageAsync({ action: 'UPDATE_STATS', delta: { skipped: 1, reason: 'unrecognized' } });
+    await recordSkip('unrecognized');
     card.style.border = originalBorder;
     return 'skipped_unrecognized';
   }
@@ -806,7 +821,8 @@
   }
 
   async function runCrawlLoop() {
-    if (isRunning) return;
+    if (isRunning || isStartingCrawl) return;
+    isStartingCrawl = true;
 
     // Guard: Verify this tab is the single designated session tab (prevents multi-tab clashing)
     let auth = { isAllowed: true };
@@ -824,13 +840,15 @@
       });
     } catch (_) {
       auth = { isAllowed: true };
+    } finally {
+      isStartingCrawl = false;
     }
 
     if (!auth || !auth.isAllowed) {
-      if (auth?.reason === 'application_page') return;
+      if (auth?.reason === 'application_page' || auth?.reason === 'session_not_running') return;
       console.log(`[Indeed Auto-Applier] Tab #${auth?.tabId} is waiting (session designated tab is #${auth?.sessionTabId}). Retrying in 3s...`);
       setTimeout(() => {
-        if (!isRunning) runCrawlLoop();
+        if (!isRunning && !isStartingCrawl) runCrawlLoop();
       }, 3000);
       return;
     }
@@ -919,15 +937,19 @@
             break;
           }
 
+          const outcomeTracker = { recorded: false };
           try {
-            const status = await processJobCard(card, profile, settings);
+            const status = await processJobCard(card, profile, settings, outcomeTracker);
+            if (status === 'halted' || isHalted) break;
             if (status !== 'already_processed') {
               processedAnyOnPage = true;
               await humanDelay(settings.stepDelayMs || 1500);
             }
           } catch (cardErr) {
             log(`⚠️ Error evaluating card: ${cardErr.message}. Skipping to next job...`, 'warning');
-            chrome.runtime.sendMessage({ action: 'UPDATE_STATS', delta: { skipped: 1, reason: 'unrecognized' } }).catch(() => {});
+            if (!outcomeTracker.recorded && !isHalted) {
+              await sendMessageAsync({ action: 'UPDATE_STATS', delta: { scanned: 1, skipped: 1, reason: 'unrecognized' } });
+            }
             try { card.style.border = ''; } catch (_) {}
           }
         }

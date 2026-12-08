@@ -146,7 +146,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     ruleQuery.value = settings.targetJobQuery || profile.work?.targetRole?.jobTitle || 'Data Analyst';
     ruleLocation.value = settings.targetLocation || profile.work?.targetRole?.targetLocation || 'City, State';
     ruleExp.value = settings.userYearsExp !== undefined ? settings.userYearsExp : 1;
-    ruleSalary.value = settings.minMonthlySalary || 25000;
+    ruleSalary.value = settings.minMonthlySalary !== undefined ? settings.minMonthlySalary : 25000;
     ruleUnlistedExp.value = settings.unlistedExpAction || 'apply';
     ruleMaxJobs.value = settings.maxJobsPerSession || 25;
     ruleDelay.value = settings.stepDelayMs || 1500;
@@ -287,7 +287,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       });
 
       card.querySelector('.btn-delete-job').addEventListener('click', async () => {
-        jobs.splice(index, 1);
+        const origIdx = jobs.indexOf(job);
+        if (origIdx !== -1) jobs.splice(origIdx, 1);
         await chrome.storage.local.set({ savedJobs: jobs });
         renderSavedJobs(jobs);
       });
@@ -343,7 +344,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       });
 
       card.querySelector('.btn-delete-job').addEventListener('click', async () => {
-        jobs.splice(index, 1);
+        const origIdx = jobs.indexOf(job);
+        if (origIdx !== -1) jobs.splice(origIdx, 1);
         await chrome.storage.local.set({ appliedJobs: jobs });
         renderAppliedJobs(jobs);
       });
@@ -533,6 +535,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     const categories = [
       { key: 'experience', label: '🎓 Experience Exceeded', class: 'fill-exp' },
+      { key: 'senior', label: '👔 Senior / Managerial Role', class: 'fill-exp' },
       { key: 'salary', label: '💰 Salary Floor Unmet', class: 'fill-salary' },
       { key: 'blacklist', label: '🚫 Blacklist Keyword', class: 'fill-blacklist' },
       { key: 'location', label: '📍 Outside Target Location', class: 'fill-loc' },
@@ -1019,11 +1022,13 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
 
   btnStart.addEventListener('click', async () => {
+    const parsedExp = parseFloat(ruleExp.value);
+    const parsedSalary = parseInt(ruleSalary.value, 10);
     const customSettings = {
       targetJobQuery: ruleQuery.value.trim() || 'Data Analyst',
       targetLocation: ruleLocation.value.trim() || 'City, State',
-      userYearsExp: parseFloat(ruleExp.value) || 1,
-      minMonthlySalary: parseInt(ruleSalary.value, 10) || 25000,
+      userYearsExp: Number.isFinite(parsedExp) ? parsedExp : 1,
+      minMonthlySalary: Number.isFinite(parsedSalary) ? parsedSalary : 25000,
       unlistedExpAction: ruleUnlistedExp.value,
       maxJobsPerSession: parseInt(ruleMaxJobs.value, 10) || 25,
       stepDelayMs: parseInt(ruleDelay.value, 10) || 1500,
@@ -1062,11 +1067,13 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
 
   btnSaveRules.addEventListener('click', async () => {
+    const parsedExp = parseFloat(ruleExp.value);
+    const parsedSalary = parseInt(ruleSalary.value, 10);
     const updated = {
       targetJobQuery: ruleQuery.value.trim(),
       targetLocation: ruleLocation.value.trim(),
-      userYearsExp: parseFloat(ruleExp.value) || 1,
-      minMonthlySalary: parseInt(ruleSalary.value, 10) || 25000,
+      userYearsExp: Number.isFinite(parsedExp) ? parsedExp : 1,
+      minMonthlySalary: Number.isFinite(parsedSalary) ? parsedSalary : 25000,
       unlistedExpAction: ruleUnlistedExp.value,
       maxJobsPerSession: parseInt(ruleMaxJobs.value, 10) || 25,
       stepDelayMs: parseInt(ruleDelay.value, 10) || 1500,

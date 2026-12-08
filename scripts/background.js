@@ -171,7 +171,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 
   if (request.action === 'SAVE_JOB' && request.job) {
-    handleSaveJob(request.job)
+    handleSaveJob(request.job, Boolean(request.countScanned), request.applyId || null)
       .then(res => sendResponse(res))
       .catch(err => sendResponse({ success: false, error: err.message }));
     return true;
@@ -536,23 +536,40 @@ async function handleStopAutoApply() {
 }
 
 // Save job handler
-function handleSaveJob(job) {
+function handleSaveJob(job, countScanned = false, applyId = null) {
   return enqueueStorageOp(async () => {
-    const data = await chrome.storage.local.get(['savedJobs']);
+    const data = await chrome.storage.local.get(['savedJobs', 'pendingApply']);
     const saved = data.savedJobs || [];
+    const pending = data.pendingApply;
 
-    const existingIndex = saved.findIndex(j => (job.jk && j.jk === job.jk) || (job.url && j.url === job.url) || (job.title === job.title && job.company === job.company));
+    let shouldCountScanned = countScanned;
+    if (pending && ((applyId && pending.id === applyId) || (job.jk && pending.job?.jk === job.jk))) {
+      if (pending.scannedRecorded) {
+        shouldCountScanned = false;
+      } else if (countScanned) {
+        pending.scannedRecorded = true;
+        await chrome.storage.local.set({ pendingApply: pending });
+      }
+    }
+
+    const statsDelta = shouldCountScanned ? { scanned: 1, saved: 1 } : { saved: 1 };
+
+    const existingIndex = saved.findIndex(j => {
+      if (isRealJobKey(job.jk) && isRealJobKey(j.jk)) return j.jk === job.jk;
+      if (job.url && j.url && j.url === job.url) return true;
+      return Boolean(j.title && job.title && j.title === job.title && j.company && job.company && j.company === job.company);
+    });
     if (existingIndex === -1) {
       job.savedAt = new Date().toISOString();
       saved.unshift(job);
       await chrome.storage.local.set({ savedJobs: saved });
-      await updateSessionStatsInternal({ saved: 1 });
+      await updateSessionStatsInternal(statsDelta);
       await appendSessionLog(`📋 Saved Job: "${job.title}" at "${job.company}" (${job.reason || 'Company Site / Review'})`, 'success');
     } else {
       saved[existingIndex].savedAt = new Date().toISOString();
       if (job.reason) saved[existingIndex].reason = job.reason;
       await chrome.storage.local.set({ savedJobs: saved });
-      await updateSessionStatsInternal({ saved: 1 });
+      await updateSessionStatsInternal(statsDelta);
       await appendSessionLog(`📋 Updated Saved Job: "${job.title}" (${job.reason || 'Review'})`, 'info');
     }
     return { success: true, savedCount: saved.length };
@@ -569,6 +586,7 @@ function handlePrepareApplication(job, applyHref, sender) {
       sourceTabId: sender?.tab?.id || null,
       applyTabId: null,
       isCrawlerManaged: true,
+      scannedRecorded: false,
       status: 'pending',
       failureReason: null,
       createdAt: Date.now(),
@@ -642,10 +660,13 @@ function handleGetPendingApplication(sender) {
     const data = await chrome.storage.local.get(['pendingApply']);
     const pending = data.pendingApply;
     if (!pending) return { pendingApply: null };
+    if (pending.status !== 'pending' && pending.status !== 'in_progress' && pending.status !== 'auth_required') {
+      return { pendingApply: null };
+    }
     const tabId = sender?.tab?.id;
     const isFresh = (Date.now() - pending.createdAt) < 300000;
     const matches = (tabId && (tabId === pending.applyTabId || tabId === pending.sourceTabId)) ||
-      (isFresh && !pending.applyTabId && pending.status !== 'applied');
+      (isFresh && !pending.applyTabId);
     return { pendingApply: matches ? pending : null };
   });
 }
@@ -719,11 +740,13 @@ function handleJobApplied(job, sender) {
     const companyPlaceholders = ['unknown company', 'company on indeed'];
 
     const senderTabId = sender?.tab?.id;
+    const hasConflictingRealJk = isRealJobKey(job.jk) && isRealJobKey(pending?.job?.jk) && job.jk !== pending.job.jk;
+    const isPendingActive = Boolean(pending && (pending.status === 'pending' || pending.status === 'in_progress' || pending.status === 'auth_required'));
     const matchesPending = Boolean(
-      pending && (
-        (senderTabId && (senderTabId === pending.applyTabId || senderTabId === pending.sourceTabId)) ||
+      pending && !hasConflictingRealJk && (
         (isRealJobKey(job.jk) && pending.job?.jk === job.jk) ||
-        (pending.status !== 'applied' && (Date.now() - pending.createdAt) < 300000 && sender?.tab?.url && isApplyWizardOrAuthUrl(sender.tab.url))
+        (isPendingActive && senderTabId && (senderTabId === pending.applyTabId || senderTabId === pending.sourceTabId)) ||
+        (isPendingActive && (Date.now() - pending.createdAt) < 300000 && sender?.tab?.url && isApplyWizardOrAuthUrl(sender.tab.url))
       )
     );
 
@@ -797,7 +820,12 @@ function handleJobApplied(job, sender) {
       await chrome.storage.local.set(updates);
 
       const delta = { applied: 1 };
-      if (removedSessionIncomplete) delta.saved = -1;
+      if (removedSessionIncomplete) {
+        delta.saved = -1;
+      } else if (!(matchesPending && pending.scannedRecorded)) {
+        delta.scanned = 1;
+        if (matchesPending) pending.scannedRecorded = true;
+      }
       await updateSessionStatsInternal(delta);
       await appendSessionLog(`✅ Successfully applied: "${mergedJob.title}" at "${mergedJob.company}"!`, 'success');
     }

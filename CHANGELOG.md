@@ -8,6 +8,7 @@ This document serves as the permanent chronological reference for all updates, f
 
 | Version | Date & Timestamp | Type | Key Highlights |
 |---|---|---|---|
+| **`v1.2.3`** | 2026-12-08 20:52 IST | **Atomic Scanned Accounting & Instant Halt Fix** | Eliminated `Scanned != Applied + Saved + Skipped` drift and post-Stop card evaluation: removed premature `scanned: 1` at card start and made `scanned: 1` atomic with each job's final outcome (`applied`, `saved`, or `skipped`) in `background.js` & `applier.js`; added halt checks inside/after `waitForJobDetails` and `executeIndeedApplication` so Stop halts immediately without inspecting extra cards or saving `Incomplete: halted`; prevented concurrent `runCrawlLoop` startup; added `senior` to drop-off analytics and `0`-safe parsing in `popup.js`. |
 | **`v1.2.2`** | 2026-12-08 20:40 IST | **Applied Job Counting & SmartApply Cross-Tab Tracking Fix** | Fixed applied jobs not incrementing: tracked `smartapply.indeed.com` `target="_blank"` new-tab flows via `pendingApply` & `chrome.tabs` lifecycle listeners; added submission/confirmation detection & `JOB_APPLIED` reporting in `form-filler.js` (covering auto-apply, manual submits, and `/post-apply` pages); prevented `applier.js` / `CHECK_CRAWLER_TAB` from crawling or stealing `session.tabId` on `smartapply.indeed.com`/`secure.indeed.com`; unmasked child iframe messaging; serialized storage updates with an async queue to eliminate stat overwrites. |
 | **`v1.2.1`** | 2026-10-01 23:45 IST | **Crawler Tab Lock Auto-Adoption & Unfreeze Fix** | Resolved crawler freeze on `Resuming active auto-apply session on page load...`: prioritized active Indeed tab in `handleStartAutoApply` to eliminate redundant tab spawning; upgraded `CHECK_CRAWLER_TAB` to automatically adopt active tabs if tab ID changes or previous tab closes; added resilient 5s timeout fallback and 3s retry loop to prevent silent crawler lockup. |
 | **`v1.2.0`** | 2026-09-17 12:55 IST | **Unified Multi-Role Search (Exact As Typed, No "OR")** | Updated search query engine to send the user's full target query (e.g. `Data Analyst, MIS Analyst, MIS Executive`) directly to Indeed without splitting or injecting boolean `OR`. Indeed's search bar shows all roles simultaneously exactly as entered, and the crawler searches and processes jobs across all roles in a single unified feed. |
@@ -41,6 +42,17 @@ This document serves as the permanent chronological reference for all updates, f
 ---
 
 ## 🔍 Detailed Version Records
+
+### `v1.2.3` — Atomic Scanned Accounting & Instant Halt Fix
+- **Date**: December 8, 2026 (20:52 IST)
+- **Files Modified**: `scripts/applier.js`, `scripts/background.js`, `popup/popup.js`, `manifest.json`, `CHANGELOG.md`.
+- **Root Cause Solved:**
+  - `processJobCard` previously incremented `scanned: 1` at card entry before `waitForJobDetails` and `executeIndeedApplication`, and did not check `isHalted` inside/after `waitForJobDetails`. Stopping mid-card could both evaluate an extra card seconds after Stop (`⏹ Session halted by user request` followed by `Inspecting`/`Skipped`) and leave `Scanned > Applied + Saved + Skipped`.
+  - Additionally, `runCrawlLoop` set `isRunning = true` only after `CHECK_CRAWLER_TAB` resolved, allowing duplicate startup races, and `renderDropoffAnalytics` lacked the `senior` skip category.
+- **What Was Added / Updated:**
+  1. **⚖️ Atomic `Scanned` + Outcome Accounting**: `scanned: 1` is now emitted only inside the exact same queued `background.js` transaction as `applied: 1`, `saved: 1`, or `skipped: 1` (preventing `Scanned` from ever diverging from `Applied + Saved + Skipped`).
+  2. **⏹ Instant Mid-Card Halt**: Added `isHalted` abort checks inside and right after `waitForJobDetails`, skipped saving `⚠️ Incomplete: halted`, and added `isStartingCrawl` lock in `runCrawlLoop`.
+  3. **📊 Popup Accounting & Drop-Off Polish**: Added `senior` skip category to `renderDropoffAnalytics`, preserved `0` for experience/salary inputs, and fixed filtered delete indexing in Saved/Applied lists.
 
 ### `v1.2.2` — Applied Job Counting & SmartApply Cross-Tab Tracking Fix
 - **Date**: December 8, 2026 (20:40 IST)
