@@ -5,6 +5,38 @@
 
 const notificationTabMap = new Map();
 
+// Serialize read-modify-write storage mutations to prevent race conditions across frames/tabs
+let storageQueue = Promise.resolve();
+function enqueueStorageOp(fn) {
+  const run = storageQueue.then(() => fn());
+  storageQueue = run.catch(() => {});
+  return run;
+}
+
+// Identify Indeed application wizard, confirmation, or auth URLs (never adopt as crawler tab)
+function isApplyWizardOrAuthUrl(url) {
+  if (!url) return false;
+  const lower = String(url).toLowerCase();
+  return (
+    lower.includes('smartapply.indeed.com') ||
+    lower.includes('indeedapply.com') ||
+    lower.includes('ia.indeed.com') ||
+    lower.includes('secure.indeed.com') ||
+    lower.includes('/beta/indeedapply') ||
+    lower.includes('/post-apply') ||
+    /https?:\/\/[^/]*indeed\.com\/apply(?:\/|\?|$)/i.test(lower)
+  );
+}
+
+function isRealJobKey(jk) {
+  return Boolean(jk && !String(jk).startsWith('job_'));
+}
+
+function isPlaceholderValue(val, placeholders) {
+  if (!val) return true;
+  return placeholders.includes(String(val).trim().toLowerCase());
+}
+
 // Helper to push a live log message to storage and broadcast to popup
 async function appendSessionLog(message, type = 'info') {
   const timestamp = new Date().toLocaleTimeString();
@@ -31,20 +63,21 @@ function getLocalDateKey(d = new Date()) {
   return `${year}-${month}-${day}`;
 }
 
-// Update session statistics and persistent daily analytics
-async function updateSessionStats(delta) {
+// Update session statistics and persistent daily analytics (internal, must run inside enqueueStorageOp)
+async function updateSessionStatsInternal(delta) {
   try {
     const data = await chrome.storage.local.get(['autoApplySession', 'analyticsHistory']);
     const session = data.autoApplySession || { isRunning: false, stats: { scanned: 0, applied: 0, saved: 0, skipped: 0 } };
+    session.stats = session.stats || { scanned: 0, applied: 0, saved: 0, skipped: 0 };
     session.skipReasons = session.skipReasons || { blacklist: 0, location: 0, salary: 0, experience: 0, senior: 0, company: 0, easy_apply: 0, unrecognized: 0 };
     
-    if (delta.scanned) session.stats.scanned = (session.stats.scanned || 0) + delta.scanned;
-    if (delta.applied) session.stats.applied = (session.stats.applied || 0) + delta.applied;
-    if (delta.saved) session.stats.saved = (session.stats.saved || 0) + delta.saved;
+    if (delta.scanned) session.stats.scanned = Math.max(0, (session.stats.scanned || 0) + delta.scanned);
+    if (delta.applied) session.stats.applied = Math.max(0, (session.stats.applied || 0) + delta.applied);
+    if (delta.saved) session.stats.saved = Math.max(0, (session.stats.saved || 0) + delta.saved);
     if (delta.skipped) {
-      session.stats.skipped = (session.stats.skipped || 0) + delta.skipped;
+      session.stats.skipped = Math.max(0, (session.stats.skipped || 0) + delta.skipped);
       if (delta.reason) {
-        session.skipReasons[delta.reason] = (session.skipReasons[delta.reason] || 0) + delta.skipped;
+        session.skipReasons[delta.reason] = Math.max(0, (session.skipReasons[delta.reason] || 0) + delta.skipped);
       }
     }
 
@@ -64,13 +97,13 @@ async function updateSessionStats(delta) {
     }
     history[today].skipReasons = history[today].skipReasons || { blacklist: 0, location: 0, salary: 0, experience: 0, senior: 0, company: 0, easy_apply: 0, unrecognized: 0 };
 
-    if (delta.scanned) history[today].scanned = (history[today].scanned || 0) + delta.scanned;
-    if (delta.applied) history[today].applied = (history[today].applied || 0) + delta.applied;
-    if (delta.saved) history[today].saved = (history[today].saved || 0) + delta.saved;
+    if (delta.scanned) history[today].scanned = Math.max(0, (history[today].scanned || 0) + delta.scanned);
+    if (delta.applied) history[today].applied = Math.max(0, (history[today].applied || 0) + delta.applied);
+    if (delta.saved) history[today].saved = Math.max(0, (history[today].saved || 0) + delta.saved);
     if (delta.skipped) {
-      history[today].skipped = (history[today].skipped || 0) + delta.skipped;
+      history[today].skipped = Math.max(0, (history[today].skipped || 0) + delta.skipped);
       if (delta.reason) {
-        history[today].skipReasons[delta.reason] = (history[today].skipReasons[delta.reason] || 0) + delta.skipped;
+        history[today].skipReasons[delta.reason] = Math.max(0, (history[today].skipReasons[delta.reason] || 0) + delta.skipped);
       }
     }
     history[today].lastUpdated = Date.now();
@@ -85,6 +118,10 @@ async function updateSessionStats(delta) {
   } catch (err) {
     console.error('[Background] Failed to update stats:', err);
   }
+}
+
+function updateSessionStats(delta) {
+  return enqueueStorageOp(() => updateSessionStatsInternal(delta));
 }
 
 // Runtime message listener
@@ -110,8 +147,26 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 
   if (request.action === 'UPDATE_STATS') {
-    updateSessionStats(request.delta || {});
-    sendResponse({ success: true });
+    updateSessionStats(request.delta || {})
+      .then(() => sendResponse({ success: true }))
+      .catch(err => sendResponse({ success: false, error: err.message }));
+    return true;
+  }
+
+  if (request.action === 'MARK_PROCESSED_JK' && request.jk) {
+    enqueueStorageOp(async () => {
+      const data = await chrome.storage.local.get(['autoApplySession']);
+      const session = data.autoApplySession;
+      if (!session) return { success: false };
+      session.processedJks = session.processedJks || [];
+      if (!session.processedJks.includes(request.jk)) {
+        session.processedJks.push(request.jk);
+        await chrome.storage.local.set({ autoApplySession: session });
+      }
+      return { success: true };
+    })
+      .then(res => sendResponse(res))
+      .catch(err => sendResponse({ success: false, error: err.message }));
     return true;
   }
 
@@ -123,9 +178,97 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 
   if (request.action === 'JOB_APPLIED' && request.job) {
-    handleJobApplied(request.job)
+    handleJobApplied(request.job, sender)
       .then(res => sendResponse(res))
       .catch(err => sendResponse({ success: false, error: err.message }));
+    return true;
+  }
+
+  if (request.action === 'PREPARE_APPLICATION' && request.job) {
+    handlePrepareApplication(request.job, request.applyHref, sender)
+      .then(res => sendResponse(res))
+      .catch(err => sendResponse({ success: false, error: err.message }));
+    return true;
+  }
+
+  if (request.action === 'OPEN_APPLY_TAB' && request.url) {
+    handleOpenApplyTab(request.applyId, request.url, sender)
+      .then(res => sendResponse(res))
+      .catch(err => sendResponse({ success: false, error: err.message }));
+    return true;
+  }
+
+  if (request.action === 'GET_APPLICATION_STATUS') {
+    handleGetApplicationStatus(request.applyId)
+      .then(res => sendResponse(res))
+      .catch(err => sendResponse({ status: 'unknown', error: err.message }));
+    return true;
+  }
+
+  if (request.action === 'GET_PENDING_APPLICATION') {
+    handleGetPendingApplication(sender)
+      .then(res => sendResponse(res))
+      .catch(err => sendResponse({ pendingApply: null, error: err.message }));
+    return true;
+  }
+
+  if (request.action === 'APPLICATION_PROGRESS') {
+    enqueueStorageOp(async () => {
+      const data = await chrome.storage.local.get(['pendingApply']);
+      const pending = data.pendingApply;
+      if (!pending) return { ok: false };
+      const tabId = sender?.tab?.id;
+      const matchesTab = !tabId || pending.applyTabId === tabId || pending.sourceTabId === tabId ||
+        (!pending.applyTabId && sender?.tab?.url && isApplyWizardOrAuthUrl(sender.tab.url) && (Date.now() - pending.createdAt) < 180000);
+      if (!matchesTab) return { ok: false };
+      if (!pending.applyTabId && tabId && tabId !== pending.sourceTabId && sender?.tab?.url && isApplyWizardOrAuthUrl(sender.tab.url)) {
+        pending.applyTabId = tabId;
+      }
+      if (pending.status === 'pending' || pending.status === 'auth_required') {
+        pending.status = 'in_progress';
+      }
+      pending.lastActivityAt = Date.now();
+      await chrome.storage.local.set({ pendingApply: pending });
+      return { ok: true };
+    })
+      .then(res => sendResponse(res))
+      .catch(() => sendResponse({ ok: false }));
+    return true;
+  }
+
+  if (request.action === 'APPLICATION_AUTH_REQUIRED') {
+    enqueueStorageOp(async () => {
+      const data = await chrome.storage.local.get(['pendingApply']);
+      const pending = data.pendingApply;
+      if (!pending || pending.status === 'applied') return { ok: false };
+      const tabId = sender?.tab?.id;
+      if (tabId && !pending.applyTabId && tabId !== pending.sourceTabId) {
+        pending.applyTabId = tabId;
+      }
+      if (pending.status !== 'auth_required') {
+        pending.status = 'auth_required';
+        await appendSessionLog('🔐 Indeed sign-in required in application tab. Waiting for sign-in...', 'warning');
+      }
+      pending.lastActivityAt = Date.now();
+      await chrome.storage.local.set({ pendingApply: pending });
+      return { ok: true };
+    })
+      .then(res => sendResponse(res))
+      .catch(() => sendResponse({ ok: false }));
+    return true;
+  }
+
+  if (request.action === 'APPLICATION_STUCK') {
+    handleApplicationStuck(request.reason, sender)
+      .then(res => sendResponse(res))
+      .catch(() => sendResponse({ ok: false }));
+    return true;
+  }
+
+  if (request.action === 'CLOSE_PENDING_APPLY_TAB') {
+    handleClosePendingApplyTab(request.applyId)
+      .then(res => sendResponse(res))
+      .catch(() => sendResponse({ ok: false }));
     return true;
   }
 
@@ -170,59 +313,55 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 
   if (request.action === 'CHECK_CRAWLER_TAB') {
-    chrome.storage.local.get(['autoApplySession'], async (data) => {
+    enqueueStorageOp(async () => {
+      const data = await chrome.storage.local.get(['autoApplySession']);
       const session = data?.autoApplySession;
       if (!session || !session.isRunning) {
-        sendResponse({ isAllowed: false, reason: 'session_not_running' });
-        return;
+        return { isAllowed: false, reason: 'session_not_running' };
+      }
+
+      const senderUrl = sender?.tab?.url || '';
+      if (isApplyWizardOrAuthUrl(senderUrl)) {
+        return { isAllowed: false, reason: 'application_page' };
       }
 
       const senderTabId = sender?.tab?.id;
       if (!senderTabId) {
-        // Content script without explicit sender.tab: allow if session is running
-        sendResponse({ isAllowed: true });
-        return;
+        return { isAllowed: true };
       }
 
-      // If matches session tabId or no tabId set yet, allow immediately
       if (!session.tabId || session.tabId === senderTabId) {
         if (!session.tabId) {
           session.tabId = senderTabId;
           await chrome.storage.local.set({ autoApplySession: session });
         }
-        sendResponse({ isAllowed: true, tabId: senderTabId });
-        return;
+        return { isAllowed: true, tabId: senderTabId };
       }
 
-      // If sender tab is currently the active tab in its window, adopt it!
       if (sender.tab?.active) {
         console.log(`[Background] Adopting active Indeed tab #${senderTabId} as crawler tab (was #${session.tabId})`);
         session.tabId = senderTabId;
         await chrome.storage.local.set({ autoApplySession: session });
-        sendResponse({ isAllowed: true, tabId: senderTabId, adopted: true });
-        return;
+        return { isAllowed: true, tabId: senderTabId, adopted: true };
       }
 
-      // Check if previous session tab is still open and valid
       try {
         const prevTab = await chrome.tabs.get(session.tabId);
-        if (!prevTab || !prevTab.url || !prevTab.url.includes('indeed.com')) {
+        if (!prevTab || !prevTab.url || !prevTab.url.includes('indeed.com') || isApplyWizardOrAuthUrl(prevTab.url)) {
           session.tabId = senderTabId;
           await chrome.storage.local.set({ autoApplySession: session });
-          sendResponse({ isAllowed: true, tabId: senderTabId, adopted: true });
-          return;
+          return { isAllowed: true, tabId: senderTabId, adopted: true };
         }
       } catch (_) {
-        // Previous tab was closed! Adopt sender tab!
         session.tabId = senderTabId;
         await chrome.storage.local.set({ autoApplySession: session });
-        sendResponse({ isAllowed: true, tabId: senderTabId, adopted: true });
-        return;
+        return { isAllowed: true, tabId: senderTabId, adopted: true };
       }
 
-      // Another tab is legitimately active
-      sendResponse({ isAllowed: false, tabId: senderTabId, sessionTabId: session.tabId });
-    });
+      return { isAllowed: false, tabId: senderTabId, sessionTabId: session.tabId };
+    })
+      .then(res => sendResponse(res))
+      .catch(err => sendResponse({ isAllowed: false, error: err.message }));
     return true;
   }
 
@@ -261,15 +400,17 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       sendResponse({ status: 'ignored' });
       return true;
     }
-    chrome.storage.local.get(['autoApplySession'], (data) => {
+    enqueueStorageOp(async () => {
+      const data = await chrome.storage.local.get(['autoApplySession']);
       if (sender?.tab?.id && data?.autoApplySession?.tabId && sender.tab.id !== data.autoApplySession.tabId) {
         console.warn('[Background] Ignored SESSION_COMPLETED from non-session tab:', sender.tab.id);
-        sendResponse({ status: 'ignored' });
-        return true;
+        return { status: 'ignored' };
       }
-      handleSessionCompleted(request.summary);
-      sendResponse({ status: 'ok' });
-    });
+      await handleSessionCompletedInternal(request.summary);
+      return { status: 'ok' };
+    })
+      .then(res => sendResponse(res))
+      .catch(err => sendResponse({ status: 'error', error: err.message }));
     return true;
   }
 });
@@ -335,10 +476,13 @@ async function handleStartAutoApply(customSettings) {
   history[today].sessions = (history[today].sessions || 0) + 1;
   history[today].lastUpdated = Date.now();
 
-  await chrome.storage.local.set({
-    autoApplySession: session,
-    sessionLogs: [],
-    analyticsHistory: history
+  await enqueueStorageOp(async () => {
+    await chrome.storage.local.set({
+      autoApplySession: session,
+      sessionLogs: [],
+      analyticsHistory: history,
+      pendingApply: null
+    });
   });
 
   await appendSessionLog(`🚀 Auto-Apply session started for "${rawQuery}" in "${settings.targetLocation || 'India'}" (Filter: Last 24 Hours)`, 'info');
@@ -355,29 +499,31 @@ async function handleStartAutoApply(customSettings) {
 
 // Stop auto apply handler
 async function handleStopAutoApply() {
-  const data = await chrome.storage.local.get(['autoApplySession', 'sessionHistory']);
-  const session = data.autoApplySession || {};
-  session.isRunning = false;
+  await enqueueStorageOp(async () => {
+    const data = await chrome.storage.local.get(['autoApplySession', 'sessionHistory']);
+    const session = data.autoApplySession || {};
+    session.isRunning = false;
 
-  if (session.startTime) {
-    const sessionHistory = data.sessionHistory || [];
-    sessionHistory.unshift({
-      id: session.sessionId || ('sess_' + session.startTime),
-      date: getLocalDateKey(new Date(session.startTime)),
-      startTime: session.startTime,
-      endTime: Date.now(),
-      query: session.targetQuery || session.settings?.targetJobQuery || 'Job Search',
-      location: session.settings?.targetLocation || '',
-      maxJobs: session.settings?.maxJobsPerSession || 25,
-      stats: { ...(session.stats || { scanned: 0, applied: 0, saved: 0, skipped: 0 }) },
-      skipReasons: { ...(session.skipReasons || {}) },
-      status: 'stopped'
-    });
-    if (sessionHistory.length > 100) sessionHistory.pop();
-    await chrome.storage.local.set({ autoApplySession: session, sessionHistory });
-  } else {
-    await chrome.storage.local.set({ autoApplySession: session });
-  }
+    if (session.startTime) {
+      const sessionHistory = data.sessionHistory || [];
+      sessionHistory.unshift({
+        id: session.sessionId || ('sess_' + session.startTime),
+        date: getLocalDateKey(new Date(session.startTime)),
+        startTime: session.startTime,
+        endTime: Date.now(),
+        query: session.targetQuery || session.settings?.targetJobQuery || 'Job Search',
+        location: session.settings?.targetLocation || '',
+        maxJobs: session.settings?.maxJobsPerSession || 25,
+        stats: { ...(session.stats || { scanned: 0, applied: 0, saved: 0, skipped: 0 }) },
+        skipReasons: { ...(session.skipReasons || {}) },
+        status: 'stopped'
+      });
+      if (sessionHistory.length > 100) sessionHistory.pop();
+      await chrome.storage.local.set({ autoApplySession: session, sessionHistory, pendingApply: null });
+    } else {
+      await chrome.storage.local.set({ autoApplySession: session, pendingApply: null });
+    }
+  });
 
   await appendSessionLog('⏹ Auto-Apply session stopped by user.', 'warning');
 
@@ -390,53 +536,291 @@ async function handleStopAutoApply() {
 }
 
 // Save job handler
-async function handleSaveJob(job) {
-  const data = await chrome.storage.local.get(['savedJobs']);
-  const saved = data.savedJobs || [];
+function handleSaveJob(job) {
+  return enqueueStorageOp(async () => {
+    const data = await chrome.storage.local.get(['savedJobs']);
+    const saved = data.savedJobs || [];
 
-  const existingIndex = saved.findIndex(j => (job.jk && j.jk === job.jk) || (job.url && j.url === job.url) || (j.title === job.title && j.company === job.company));
-  if (existingIndex === -1) {
-    job.savedAt = new Date().toISOString();
-    saved.unshift(job);
-    await chrome.storage.local.set({ savedJobs: saved });
-    await updateSessionStats({ saved: 1 });
-    await appendSessionLog(`📋 Saved Job: "${job.title}" at "${job.company}" (${job.reason || 'Company Site / Review'})`, 'success');
-  } else {
-    saved[existingIndex].savedAt = new Date().toISOString();
-    if (job.reason) saved[existingIndex].reason = job.reason;
-    await chrome.storage.local.set({ savedJobs: saved });
-    await updateSessionStats({ saved: 1 });
-    await appendSessionLog(`📋 Updated Saved Job: "${job.title}" (${job.reason || 'Review'})`, 'info');
-  }
-  return { success: true, savedCount: saved.length };
+    const existingIndex = saved.findIndex(j => (job.jk && j.jk === job.jk) || (job.url && j.url === job.url) || (job.title === job.title && job.company === job.company));
+    if (existingIndex === -1) {
+      job.savedAt = new Date().toISOString();
+      saved.unshift(job);
+      await chrome.storage.local.set({ savedJobs: saved });
+      await updateSessionStatsInternal({ saved: 1 });
+      await appendSessionLog(`📋 Saved Job: "${job.title}" at "${job.company}" (${job.reason || 'Company Site / Review'})`, 'success');
+    } else {
+      saved[existingIndex].savedAt = new Date().toISOString();
+      if (job.reason) saved[existingIndex].reason = job.reason;
+      await chrome.storage.local.set({ savedJobs: saved });
+      await updateSessionStatsInternal({ saved: 1 });
+      await appendSessionLog(`📋 Updated Saved Job: "${job.title}" (${job.reason || 'Review'})`, 'info');
+    }
+    return { success: true, savedCount: saved.length };
+  });
+}
+
+// Prepare pending application context before clicking "Apply with Indeed"
+function handlePrepareApplication(job, applyHref, sender) {
+  return enqueueStorageOp(async () => {
+    const pendingApply = {
+      id: `app_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      job: { ...job },
+      applyHref: applyHref || '',
+      sourceTabId: sender?.tab?.id || null,
+      applyTabId: null,
+      isCrawlerManaged: true,
+      status: 'pending',
+      failureReason: null,
+      createdAt: Date.now(),
+      lastActivityAt: Date.now(),
+      completedAt: null
+    };
+    await chrome.storage.local.set({ pendingApply });
+    return { success: true, applyId: pendingApply.id };
+  });
+}
+
+// Fallback opener if target="_blank" click is blocked by browser popup settings
+function handleOpenApplyTab(applyId, url, sender) {
+  return enqueueStorageOp(async () => {
+    const data = await chrome.storage.local.get(['pendingApply']);
+    const pending = data.pendingApply;
+    if (!pending || (applyId && pending.id !== applyId)) {
+      return { opened: false, reason: 'no_matching_pending' };
+    }
+    if (pending.applyTabId || pending.status !== 'pending') {
+      return { opened: false, reason: 'already_open', applyTabId: pending.applyTabId, status: pending.status };
+    }
+
+    const openerId = pending.sourceTabId || sender?.tab?.id;
+    const createOpts = { url, active: true };
+    if (openerId) createOpts.openerTabId = openerId;
+    const newTab = await chrome.tabs.create(createOpts);
+    pending.applyTabId = newTab.id;
+    pending.status = 'in_progress';
+    pending.lastActivityAt = Date.now();
+    await chrome.storage.local.set({ pendingApply: pending });
+    return { opened: true, applyTabId: newTab.id };
+  });
+}
+
+function handleGetApplicationStatus(applyId) {
+  return enqueueStorageOp(async () => {
+    const data = await chrome.storage.local.get(['pendingApply']);
+    const pending = data.pendingApply;
+    if (!pending || (applyId && pending.id !== applyId)) {
+      return { status: 'missing' };
+    }
+
+    if (pending.applyTabId && (pending.status === 'pending' || pending.status === 'in_progress' || pending.status === 'auth_required')) {
+      try {
+        const tab = await chrome.tabs.get(pending.applyTabId);
+        if (tab?.url && tab.url.toLowerCase().includes('secure.indeed.com') && pending.status !== 'auth_required') {
+          pending.status = 'auth_required';
+          pending.lastActivityAt = Date.now();
+          await chrome.storage.local.set({ pendingApply: pending });
+        }
+      } catch (_) {
+        pending.status = 'closed';
+        pending.failureReason = 'tab_closed';
+        pending.completedAt = Date.now();
+        await chrome.storage.local.set({ pendingApply: pending });
+      }
+    }
+
+    return {
+      status: pending.status,
+      applyTabId: pending.applyTabId,
+      failureReason: pending.failureReason,
+      lastActivityAt: pending.lastActivityAt
+    };
+  });
+}
+
+function handleGetPendingApplication(sender) {
+  return enqueueStorageOp(async () => {
+    const data = await chrome.storage.local.get(['pendingApply']);
+    const pending = data.pendingApply;
+    if (!pending) return { pendingApply: null };
+    const tabId = sender?.tab?.id;
+    const isFresh = (Date.now() - pending.createdAt) < 300000;
+    const matches = (tabId && (tabId === pending.applyTabId || tabId === pending.sourceTabId)) ||
+      (isFresh && !pending.applyTabId && pending.status !== 'applied');
+    return { pendingApply: matches ? pending : null };
+  });
+}
+
+function handleApplicationStuck(reason, sender) {
+  return enqueueStorageOp(async () => {
+    const data = await chrome.storage.local.get(['pendingApply', 'autoApplySession']);
+    const pending = data.pendingApply;
+    const session = data.autoApplySession;
+    if (!pending || pending.status === 'applied') return { ok: false };
+
+    const tabId = sender?.tab?.id;
+    if (tabId && pending.applyTabId && tabId !== pending.applyTabId && tabId !== pending.sourceTabId) {
+      return { ok: false };
+    }
+
+    pending.status = 'stuck';
+    pending.failureReason = reason || 'unresolved_fields';
+    pending.completedAt = Date.now();
+    await chrome.storage.local.set({ pendingApply: pending });
+
+    if (session?.isRunning && pending.isCrawlerManaged && pending.applyTabId && pending.applyTabId !== pending.sourceTabId) {
+      const tabToClose = pending.applyTabId;
+      const sourceTabId = pending.sourceTabId;
+      setTimeout(async () => {
+        try {
+          if (sourceTabId) await chrome.tabs.update(sourceTabId, { active: true }).catch(() => {});
+          await chrome.tabs.remove(tabToClose).catch(() => {});
+        } catch (_) {}
+      }, 600);
+    }
+
+    return { ok: true };
+  });
+}
+
+function handleClosePendingApplyTab(applyId) {
+  return enqueueStorageOp(async () => {
+    const data = await chrome.storage.local.get(['pendingApply', 'autoApplySession']);
+    const pending = data.pendingApply;
+    if (!pending || (applyId && pending.id !== applyId)) return { ok: false };
+    if (pending.status === 'applied') return { ok: false, alreadyApplied: true };
+
+    const tabToClose = pending.applyTabId;
+    const sourceTabId = pending.sourceTabId;
+    pending.status = 'timed_out';
+    pending.failureReason = 'unresolved_fields';
+    pending.completedAt = Date.now();
+    await chrome.storage.local.set({ pendingApply: pending });
+
+    if (data.autoApplySession?.isRunning && tabToClose && tabToClose !== sourceTabId) {
+      try {
+        if (sourceTabId) await chrome.tabs.update(sourceTabId, { active: true }).catch(() => {});
+        await chrome.tabs.remove(tabToClose).catch(() => {});
+      } catch (_) {}
+    }
+    return { ok: true };
+  });
 }
 
 // Applied job handler
-async function handleJobApplied(job) {
-  const data = await chrome.storage.local.get(['appliedJobs']);
-  const applied = data.appliedJobs || [];
+function handleJobApplied(job, sender) {
+  return enqueueStorageOp(async () => {
+    const data = await chrome.storage.local.get(['appliedJobs', 'savedJobs', 'pendingApply', 'autoApplySession']);
+    const applied = data.appliedJobs || [];
+    const saved = data.savedJobs || [];
+    const pending = data.pendingApply;
+    const session = data.autoApplySession;
 
-  // Deduplicate against duplicate events for the same job within 2 minutes
-  const isDuplicate = applied.some(j => {
-    if (job.jk && j.jk === job.jk) return true;
-    if (j.title === job.title && j.company === job.company) {
-      const timeDiff = Math.abs(Date.now() - new Date(j.appliedAt).getTime());
-      if (timeDiff < 120000) return true;
+    const titlePlaceholders = ['unknown role', 'untitled role', 'indeed job', 'indeed job application'];
+    const companyPlaceholders = ['unknown company', 'company on indeed'];
+
+    const senderTabId = sender?.tab?.id;
+    const matchesPending = Boolean(
+      pending && (
+        (senderTabId && (senderTabId === pending.applyTabId || senderTabId === pending.sourceTabId)) ||
+        (isRealJobKey(job.jk) && pending.job?.jk === job.jk) ||
+        (pending.status !== 'applied' && (Date.now() - pending.createdAt) < 300000 && sender?.tab?.url && isApplyWizardOrAuthUrl(sender.tab.url))
+      )
+    );
+
+    const mergedJob = { ...job };
+    if (matchesPending && pending.job) {
+      if (!isRealJobKey(mergedJob.jk) && pending.job.jk) {
+        mergedJob.jk = pending.job.jk;
+      }
+      if (isPlaceholderValue(mergedJob.title, titlePlaceholders) && pending.job.title) {
+        mergedJob.title = pending.job.title;
+      }
+      if (isPlaceholderValue(mergedJob.company, companyPlaceholders) && pending.job.company) {
+        mergedJob.company = pending.job.company;
+      }
+      if (!mergedJob.location && pending.job.location) {
+        mergedJob.location = pending.job.location;
+      }
+      if (!mergedJob.salary && pending.job.salary) {
+        mergedJob.salary = pending.job.salary;
+      }
+      if (pending.job.url && (!mergedJob.url || isApplyWizardOrAuthUrl(mergedJob.url))) {
+        mergedJob.url = pending.job.url;
+      }
     }
-    return false;
+
+    if (!mergedJob.title) mergedJob.title = 'Indeed Job';
+    if (!mergedJob.company) mergedJob.company = 'Company on Indeed';
+
+    // Deduplicate against duplicate events for the same job
+    const isDuplicate = applied.some(j => {
+      if (isRealJobKey(mergedJob.jk) && isRealJobKey(j.jk)) {
+        return j.jk === mergedJob.jk;
+      }
+      const timeDiff = Math.abs(Date.now() - new Date(j.appliedAt).getTime());
+      if (timeDiff >= 120000) return false;
+      if (!isPlaceholderValue(mergedJob.title, titlePlaceholders) &&
+          !isPlaceholderValue(mergedJob.company, companyPlaceholders) &&
+          j.title === mergedJob.title && j.company === mergedJob.company) {
+        return true;
+      }
+      if (mergedJob.applyUrl && j.applyUrl && mergedJob.applyUrl === j.applyUrl) {
+        return true;
+      }
+      return false;
+    });
+
+    if (!isDuplicate) {
+      mergedJob.appliedAt = new Date().toISOString();
+      applied.unshift(mergedJob);
+
+      // Remove any matching Incomplete saved entry if this application actually completed
+      let removedSessionIncomplete = false;
+      const filteredSaved = saved.filter(s => {
+        const isIncomplete = Boolean(s.reason && s.reason.includes('Incomplete'));
+        if (!isIncomplete) return true;
+        const matchesSaved = (isRealJobKey(mergedJob.jk) && s.jk === mergedJob.jk) ||
+          (!isPlaceholderValue(mergedJob.title, titlePlaceholders) && s.title === mergedJob.title && s.company === mergedJob.company);
+        if (matchesSaved) {
+          if (session?.startTime && s.savedAt && new Date(s.savedAt).getTime() >= session.startTime) {
+            removedSessionIncomplete = true;
+          }
+          return false;
+        }
+        return true;
+      });
+
+      const updates = { appliedJobs: applied };
+      if (filteredSaved.length !== saved.length) {
+        updates.savedJobs = filteredSaved;
+      }
+      await chrome.storage.local.set(updates);
+
+      const delta = { applied: 1 };
+      if (removedSessionIncomplete) delta.saved = -1;
+      await updateSessionStatsInternal(delta);
+      await appendSessionLog(`✅ Successfully applied: "${mergedJob.title}" at "${mergedJob.company}"!`, 'success');
+    }
+
+    if (matchesPending) {
+      pending.status = 'applied';
+      pending.completedAt = Date.now();
+      await chrome.storage.local.set({ pendingApply: pending });
+
+      const tabToClose = pending.applyTabId || (senderTabId && senderTabId !== pending.sourceTabId && isApplyWizardOrAuthUrl(sender?.tab?.url) ? senderTabId : null);
+      if (session?.isRunning && pending.isCrawlerManaged && tabToClose && tabToClose !== pending.sourceTabId) {
+        const sourceTabId = pending.sourceTabId;
+        setTimeout(async () => {
+          try {
+            if (sourceTabId) await chrome.tabs.update(sourceTabId, { active: true }).catch(() => {});
+            await chrome.tabs.remove(tabToClose).catch(() => {});
+          } catch (_) {}
+        }, 1500);
+      }
+    }
+
+    return { success: true, appliedCount: applied.length, duplicate: isDuplicate };
   });
-
-  if (isDuplicate) {
-    return { success: true, appliedCount: applied.length };
-  }
-
-  job.appliedAt = new Date().toISOString();
-  applied.unshift(job);
-  await chrome.storage.local.set({ appliedJobs: applied });
-  await updateSessionStats({ applied: 1 });
-  await appendSessionLog(`✅ Successfully applied: "${job.title}" at "${job.company}"!`, 'success');
-
-  return { success: true, appliedCount: applied.length };
 }
 
 // Query results finished - advance multi-role queue or complete session
@@ -495,11 +879,19 @@ async function handleQueryResultsFinished(summary, fromQueryIndex) {
   return { completed: true };
 }
 
-// Session complete handler
-async function handleSessionCompleted(summary = {}) {
+// Session complete handler (internal, called inside enqueueStorageOp or via handleSessionCompleted)
+async function handleSessionCompletedInternal(summary = {}) {
   const data = await chrome.storage.local.get(['autoApplySession', 'sessionHistory']);
   const session = data.autoApplySession || {};
   session.isRunning = false;
+
+  const finalStats = {
+    scanned: Math.max(session.stats?.scanned || 0, summary.scanned || 0),
+    applied: Math.max(session.stats?.applied || 0, summary.applied || 0),
+    saved: Math.max(session.stats?.saved || 0, summary.saved || 0),
+    skipped: Math.max(session.stats?.skipped || 0, summary.skipped || 0)
+  };
+  session.stats = finalStats;
 
   if (session.startTime) {
     const sessionHistory = data.sessionHistory || [];
@@ -511,22 +903,17 @@ async function handleSessionCompleted(summary = {}) {
       query: session.targetQuery || session.settings?.targetJobQuery || 'Job Search',
       location: session.settings?.targetLocation || '',
       maxJobs: session.settings?.maxJobsPerSession || 25,
-      stats: {
-        scanned: session.stats?.scanned || 0,
-        applied: summary.applied !== undefined ? summary.applied : (session.stats?.applied || 0),
-        saved: summary.saved !== undefined ? summary.saved : (session.stats?.saved || 0),
-        skipped: summary.skipped !== undefined ? summary.skipped : (session.stats?.skipped || 0)
-      },
+      stats: { ...finalStats },
       skipReasons: { ...(session.skipReasons || {}) },
       status: 'completed'
     });
     if (sessionHistory.length > 100) sessionHistory.pop();
-    await chrome.storage.local.set({ autoApplySession: session, sessionHistory });
+    await chrome.storage.local.set({ autoApplySession: session, sessionHistory, pendingApply: null });
   } else {
-    await chrome.storage.local.set({ autoApplySession: session });
+    await chrome.storage.local.set({ autoApplySession: session, pendingApply: null });
   }
 
-  const msg = `🎉 Session completed! Applied: ${summary.applied || 0}, Saved: ${summary.saved || 0}, Skipped: ${summary.skipped || 0}`;
+  const msg = `🎉 Session completed! Applied: ${finalStats.applied}, Saved: ${finalStats.saved}, Skipped: ${finalStats.skipped}`;
   await appendSessionLog(msg, 'success');
 
   if (chrome.notifications) {
@@ -546,6 +933,78 @@ async function handleSessionCompleted(summary = {}) {
       console.warn('[Background] Notification exception:', err);
     }
   }
+}
+
+function handleSessionCompleted(summary = {}) {
+  return enqueueStorageOp(() => handleSessionCompletedInternal(summary));
+}
+
+// Track crawler-spawned application tabs (e.g., smartapply.indeed.com opening in target="_blank")
+if (chrome.tabs) {
+  chrome.tabs.onCreated.addListener((tab) => {
+    enqueueStorageOp(async () => {
+      const data = await chrome.storage.local.get(['pendingApply']);
+      const pending = data.pendingApply;
+      if (!pending || pending.status !== 'pending' || pending.applyTabId) return;
+      if ((Date.now() - pending.createdAt) > 20000) return;
+
+      const tabUrl = tab.pendingUrl || tab.url || '';
+      if ((pending.sourceTabId && tab.openerTabId === pending.sourceTabId) || isApplyWizardOrAuthUrl(tabUrl)) {
+        pending.applyTabId = tab.id;
+        pending.status = tabUrl.toLowerCase().includes('secure.indeed.com') ? 'auth_required' : 'in_progress';
+        pending.lastActivityAt = Date.now();
+        await chrome.storage.local.set({ pendingApply: pending });
+      }
+    }).catch(() => {});
+  });
+
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    const url = changeInfo.url || tab?.url || '';
+    if (!url && changeInfo.status !== 'complete') return;
+
+    enqueueStorageOp(async () => {
+      const data = await chrome.storage.local.get(['pendingApply']);
+      const pending = data.pendingApply;
+      if (!pending) return;
+
+      if (pending.status === 'pending' && !pending.applyTabId && (Date.now() - pending.createdAt) <= 20000) {
+        if (tabId !== pending.sourceTabId && isApplyWizardOrAuthUrl(url)) {
+          pending.applyTabId = tabId;
+          pending.status = url.toLowerCase().includes('secure.indeed.com') ? 'auth_required' : 'in_progress';
+          pending.lastActivityAt = Date.now();
+          await chrome.storage.local.set({ pendingApply: pending });
+          return;
+        }
+      }
+
+      if (pending.applyTabId === tabId && (pending.status === 'pending' || pending.status === 'in_progress' || pending.status === 'auth_required')) {
+        if (url.toLowerCase().includes('secure.indeed.com')) {
+          if (pending.status !== 'auth_required') {
+            pending.status = 'auth_required';
+            await appendSessionLog('🔐 Indeed sign-in required in application tab. Waiting for sign-in...', 'warning');
+          }
+        } else if (isApplyWizardOrAuthUrl(url) && pending.status === 'auth_required') {
+          pending.status = 'in_progress';
+        }
+        pending.lastActivityAt = Date.now();
+        await chrome.storage.local.set({ pendingApply: pending });
+      }
+    }).catch(() => {});
+  });
+
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    enqueueStorageOp(async () => {
+      const data = await chrome.storage.local.get(['pendingApply']);
+      const pending = data.pendingApply;
+      if (!pending || pending.applyTabId !== tabId) return;
+      if (pending.status === 'pending' || pending.status === 'in_progress' || pending.status === 'auth_required') {
+        pending.status = 'closed';
+        pending.failureReason = 'tab_closed';
+        pending.completedAt = Date.now();
+        await chrome.storage.local.set({ pendingApply: pending });
+      }
+    }).catch(() => {});
+  });
 }
 
 // Notification click to switch to CAPTCHA tab

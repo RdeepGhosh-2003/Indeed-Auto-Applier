@@ -5,15 +5,15 @@
 
 (function() {
   const CONTAINER_SELECTORS = [
-    'div[role="dialog"][aria-modal="true"]',
-    'div[role="dialog"]',
     '[data-testid="ia-container"]',
     '[data-testid="ia-modal"]',
     '[data-testid="ia-JobApplication"]',
-    '[data-testid*="application"]',
-    '[data-testid*="smartapply"]',
     'main#ia-container',
     '#ia-container',
+    'div[role="dialog"][aria-modal="true"]',
+    'div[role="dialog"]',
+    '[data-testid*="application"]',
+    '[data-testid*="smartapply"]',
     'div.ia-BasePage',
     'div.ia-Container',
     'form#ia-Form',
@@ -491,6 +491,23 @@
   }
 
   /**
+   * Check if URL belongs to Indeed's standalone application wizard, confirmation, or auth flow
+   */
+  function isApplyWizardUrl(url) {
+    if (!url) return false;
+    const lower = String(url).toLowerCase();
+    return (
+      lower.includes('smartapply.indeed.com') ||
+      lower.includes('indeedapply.com') ||
+      lower.includes('ia.indeed.com') ||
+      lower.includes('secure.indeed.com') ||
+      lower.includes('/beta/indeedapply') ||
+      lower.includes('/post-apply') ||
+      /https?:\/\/[^/]*indeed\.com\/apply(?:\/|\?|$)/i.test(lower)
+    );
+  }
+
+  /**
    * Safely set value on HTMLInputElement using native property setter and dispatch React events
    */
   function setNativeInputValue(input, value) {
@@ -681,6 +698,7 @@
     getSearchInputs,
     extractSearchFillData,
     isIndeedPage,
+    isApplyWizardUrl,
     setNativeInputValue,
     setNativeCheckboxRadio,
     normalizeDegreeCategory,

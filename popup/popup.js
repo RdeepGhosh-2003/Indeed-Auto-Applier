@@ -595,8 +595,8 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     const todayKey = getLocalDateKey();
 
-    // Auto-seed today's record if missing or empty but current session has stats
-    if ((!history[todayKey] || (history[todayKey].scanned === 0 && sessionStats.scanned > 0)) &&
+    // Auto-seed today's record only if missing completely and current session has stats
+    if (!history[todayKey] &&
         (sessionStats.scanned > 0 || sessionStats.saved > 0 || sessionStats.applied > 0 || sessionStats.skipped > 0)) {
       history[todayKey] = {
         date: todayKey,
@@ -604,7 +604,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         applied: sessionStats.applied || 0,
         saved: sessionStats.saved || 0,
         skipped: sessionStats.skipped || 0,
-        sessions: 1,
+        sessions: autoApplySession.isRunning ? 1 : 0,
+        skipReasons: { ...(autoApplySession.skipReasons || {}) },
         lastUpdated: Date.now()
       };
       await chrome.storage.local.set({ analyticsHistory: history });
@@ -615,7 +616,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (period === 'daily') {
       const rec = history[todayKey] || { scanned: 0, applied: 0, saved: 0, skipped: 0, sessions: 0 };
       const todaySessions = sessions.filter(s => s.date === todayKey);
-      const sessCount = rec.sessions || todaySessions.length || (rec.scanned > 0 ? 1 : 0);
+      const sessCount = rec.sessions || todaySessions.length || ((rec.scanned > 0 || rec.applied > 0 || rec.saved > 0) ? 1 : 0);
 
       const todayDayName = now.toLocaleDateString(undefined, { weekday: 'short' });
       logsPeriodLabel.textContent = `Today, ${todayDayName} (${now.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })})`;

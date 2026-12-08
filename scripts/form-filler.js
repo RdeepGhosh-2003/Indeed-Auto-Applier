@@ -8,11 +8,71 @@
 
 (function() {
   let hasNotifiedCaptcha = false;
+  let hasNotifiedAuth = false;
+  let hasReportedApplication = false;
+  let hasReportedStuck = false;
   let activeProfile = null;
   let isObserverActive = false;
   let currentJobTitle = 'Unknown Role';
   let currentCompany = 'Unknown Company';
+  let lastSubmitClickAt = 0;
+  let lastUserActivityAt = Date.now();
+  let consecutiveStuckPolls = 0;
+  let postSubmitWatchTimer = null;
   const originalDocumentTitle = document.title || 'Indeed Job Application';
+
+  function getApplySessionKey() {
+    try {
+      const url = new URL(window.location.href);
+      return (
+        url.searchParams.get('indeedApplyableJobId') ||
+        url.searchParams.get('jk') ||
+        url.searchParams.get('vjk') ||
+        url.pathname.replace(/\/(resume|questions|contact-info|review|post-apply|confirmation).*$/i, '') ||
+        'default'
+      );
+    } catch (_) {
+      return 'default';
+    }
+  }
+
+  function isApplyWizardUrl() {
+    return Boolean(window.SpeedFillMatcher?.isApplyWizardUrl?.(window.location.href));
+  }
+
+  function isAuthOrLoginPage() {
+    const href = (window.location.href || '').toLowerCase();
+    if (href.includes('secure.indeed.com')) return true;
+    if (document.querySelector('input[type="password"]')) return true;
+    const text = (document.body?.innerText || '').toLowerCase();
+    return text.includes('create an account or sign in') || text.includes('ready to take the next step');
+  }
+
+  function isApplyPageContext(container) {
+    if (isApplyWizardUrl()) return true;
+    if (window !== window.top && container) return true;
+    if (!container || container === document || container === document.body) {
+      return Boolean(document.querySelector('[data-testid="ia-container"], #ia-container, [data-testid="ia-SuccessView"], .ia-SuccessView, [data-testid="ia-Confirmation"], .ia-Confirmation'));
+    }
+    if (container.matches) {
+      return container.matches('[data-testid="ia-container"], #ia-container, [data-testid="ia-modal"], [data-testid="ia-JobApplication"], [data-testid*="smartapply"], .ia-BasePage, .ia-Container, .ia-SuccessView, .ia-Confirmation') ||
+        Boolean(container.querySelector('.ia-Questions-item, [data-testid*="ia-"], [data-testid="ia-SuccessView"], [data-testid="ia-Confirmation"]'));
+    }
+    return false;
+  }
+
+  function sendRuntimeMessageSafe(payload) {
+    return new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage(payload, (resp) => {
+          if (chrome.runtime.lastError) resolve(null);
+          else resolve(resp || null);
+        });
+      } catch (_) {
+        resolve(null);
+      }
+    });
+  }
 
   function loadProfile(callback) {
     chrome.storage.local.get(['userProfile', 'autoApplierSettings'], (res) => {
@@ -74,15 +134,40 @@
 
   // Extract job details early from application header or document title before "Review" step hides them
   function extractJobDetailsEarly(containerArg) {
+    const applyKey = getApplySessionKey();
+    try {
+      const cachedRaw = sessionStorage.getItem('ia_speedfill_job_meta');
+      if (cachedRaw) {
+        const cached = JSON.parse(cachedRaw);
+        if (cached && cached.applyKey === applyKey && (Date.now() - cached.ts) < 600000) {
+          if (currentJobTitle === 'Unknown Role' && cached.title && cached.title !== 'Unknown Role') {
+            currentJobTitle = cached.title;
+          }
+          if (currentCompany === 'Unknown Company' && cached.company && cached.company !== 'Unknown Company') {
+            currentCompany = cached.company;
+          }
+        }
+      }
+    } catch (_) {}
+
     const appContainer = containerArg || window.SpeedFillMatcher?.getAppContainer();
     const scope = appContainer || document;
 
-    const titleEl = scope.querySelector('.ia-JobHeader-title, h1, h2, [class*="jobTitle"]');
-    const companyEl = scope.querySelector('.ia-JobHeader-company, [class*="companyName"]');
+    const ignoredHeadings = [
+      'review', 'add a resume', 'upload a resume', 'contact information',
+      'answer these questions', 'questions from', 'supporting documents',
+      'application submitted', 'your application has been submitted',
+      'ready to take the next step', 'create an account', 'sign in',
+      'employer questions', 'work experience'
+    ];
+
+    const titleEl = scope.querySelector('.ia-JobHeader-title, [data-testid="ia-JobHeader-title"], [data-testid="job-title"], [class*="JobHeader"] h1, [class*="JobHeader"] h2, [class*="jobTitle"], h1, h2');
+    const companyEl = scope.querySelector('.ia-JobHeader-company, [data-testid="ia-JobHeader-company"], [data-testid="company-name"], [class*="companyName"]');
 
     if (titleEl && titleEl.textContent) {
       const txt = titleEl.textContent.trim();
-      if (!txt.toLowerCase().includes('review') && !txt.toLowerCase().includes('add a resume') && txt.length > 3) {
+      const lower = txt.toLowerCase();
+      if (!ignoredHeadings.some(h => lower.includes(h)) && txt.length > 2) {
         currentJobTitle = txt;
       }
     }
@@ -96,7 +181,10 @@
 
     if (currentJobTitle === 'Unknown Role' || currentCompany === 'Unknown Company') {
       const pageTitle = document.title || '';
-      let parsedTitle = pageTitle.replace(' - Indeed', '').replace('Apply for ', '').replace('Apply: ', '').trim();
+      let parsedTitle = pageTitle
+        .replace(/\s*-\s*Indeed(?:\.com|\s+India|\s+Apply)?\s*$/i, '')
+        .replace(/^Apply(?:\s+for|\s+to)?\s*[:\-]?\s*/i, '')
+        .trim();
 
       if (parsedTitle.includes(' at ')) {
         const parts = parsedTitle.split(' at ');
@@ -106,10 +194,21 @@
         const parts = parsedTitle.split(' - ');
         if (currentCompany === 'Unknown Company') currentCompany = parts.pop().trim();
         if (currentJobTitle === 'Unknown Role') currentJobTitle = parts.join(' - ').trim();
-      } else if (parsedTitle && !parsedTitle.toLowerCase().includes('job search')) {
+      } else if (parsedTitle && !parsedTitle.toLowerCase().includes('job search') && !ignoredHeadings.some(h => parsedTitle.toLowerCase().includes(h))) {
         if (currentJobTitle === 'Unknown Role') currentJobTitle = parsedTitle;
       }
     }
+
+    try {
+      if (currentJobTitle !== 'Unknown Role' || currentCompany !== 'Unknown Company') {
+        sessionStorage.setItem('ia_speedfill_job_meta', JSON.stringify({
+          applyKey,
+          title: currentJobTitle,
+          company: currentCompany,
+          ts: Date.now()
+        }));
+      }
+    } catch (_) {}
   }
 
   // Detect whether an input is a date picker field
@@ -720,13 +819,17 @@
    * Find and click "Submit your application" button as soon as it becomes enabled
    */
   function clickSubmitButton(containerArg) {
+    if (Date.now() - lastSubmitClickAt < 4000) return false;
+
     const buttons = Array.from(document.querySelectorAll('button, a[role="button"], input[type="submit"], div[role="button"]'));
     const submitBtn = buttons.find(b => {
       if (b.offsetWidth === 0 && b.offsetHeight === 0) return false;
+      if (window.SpeedFillMatcher?.isInsideExcludedContainer?.(b)) return false;
       const testId = (b.getAttribute('data-testid') || '').toLowerCase();
       const aria = (b.getAttribute('aria-label') || '').toLowerCase();
       const text = (b.textContent || b.innerText || b.value || '').toLowerCase().trim();
       const isDisabled = b.disabled || b.getAttribute('aria-disabled') === 'true' || b.classList.contains('disabled');
+      if (text.includes('feedback') || text.includes('report')) return false;
 
       return (
         testId.includes('submit') || aria.includes('submit') ||
@@ -736,11 +839,96 @@
     });
 
     if (submitBtn) {
+      lastSubmitClickAt = Date.now();
+      extractJobDetailsEarly(containerArg);
       console.log('[Indeed Auto-Applier] Auto-submitting application...');
+      sendRuntimeMessageSafe({ action: 'APPLICATION_PROGRESS', status: 'submitting' });
       triggerClick(submitBtn);
+      startPostSubmitWatcher();
       return true;
     }
     return false;
+  }
+
+  function startPostSubmitWatcher() {
+    if (postSubmitWatchTimer) clearInterval(postSubmitWatchTimer);
+    let checks = 0;
+    postSubmitWatchTimer = setInterval(() => {
+      checks++;
+      const container = window.SpeedFillMatcher?.getAppContainer() || document.body;
+      if (isApplicationSubmitted(container)) {
+        clearInterval(postSubmitWatchTimer);
+        postSubmitWatchTimer = null;
+        reportApplicationSubmitted();
+        return;
+      }
+      if (checks >= 50) { // ~15s max
+        clearInterval(postSubmitWatchTimer);
+        postSubmitWatchTimer = null;
+      }
+    }, 300);
+  }
+
+  async function reportApplicationSubmitted() {
+    if (hasReportedApplication) return;
+    const applyKey = getApplySessionKey();
+    const storageFlag = `ia_speedfill_reported_${applyKey}`;
+    try {
+      if (applyKey !== 'default' && sessionStorage.getItem(storageFlag) === 'true') {
+        hasReportedApplication = true;
+        return;
+      }
+    } catch (_) {}
+
+    hasReportedApplication = true;
+    try {
+      if (applyKey !== 'default') sessionStorage.setItem(storageFlag, 'true');
+    } catch (_) {}
+
+    if (window._captchaMonitorInterval) {
+      clearInterval(window._captchaMonitorInterval);
+      window._captchaMonitorInterval = null;
+    }
+
+    extractJobDetailsEarly();
+
+    let jk = '';
+    try {
+      const u = new URL(window.location.href);
+      jk = u.searchParams.get('jk') || u.searchParams.get('vjk') || '';
+    } catch (_) {}
+
+    let pendingJob = null;
+    const pendingRes = await sendRuntimeMessageSafe({ action: 'GET_PENDING_APPLICATION' });
+    if (pendingRes?.pendingApply?.job) {
+      pendingJob = pendingRes.pendingApply.job;
+    }
+
+    const title = (currentJobTitle && currentJobTitle !== 'Unknown Role')
+      ? currentJobTitle
+      : (pendingJob?.title || 'Indeed Job');
+    const company = (currentCompany && currentCompany !== 'Unknown Company')
+      ? currentCompany
+      : (pendingJob?.company || 'Company on Indeed');
+    const finalJk = jk || pendingJob?.jk || '';
+    const applyUrl = window.location.href.split('#')[0];
+
+    const jobPayload = {
+      jk: finalJk,
+      title,
+      company,
+      location: pendingJob?.location || '',
+      salary: pendingJob?.salary || '',
+      url: pendingJob?.url || (finalJk ? `https://in.indeed.com/viewjob?jk=${finalJk}` : applyUrl),
+      applyUrl
+    };
+
+    console.log('[Indeed Auto-Applier] Reporting submitted application:', jobPayload);
+    await sendRuntimeMessageSafe({
+      action: 'JOB_APPLIED',
+      fromFormFiller: true,
+      job: jobPayload
+    });
   }
 
   function checkCaptcha() {
@@ -797,26 +985,66 @@
   }
 
   function isApplicationSubmitted(container) {
+    if (isAuthOrLoginPage()) return false;
+
     const scope = container || document;
-    const text = (scope.innerText || scope.textContent || '').toLowerCase();
+    if (!scope || !isApplyPageContext(scope)) return false;
+
+    const successBadge = typeof scope.querySelector === 'function' ? scope.querySelector(
+      '[data-testid="ia-SuccessView"], .ia-SuccessView, [data-testid="ia-Confirmation"], .ia-Confirmation, [data-testid*="post-apply" i], [class*="PostApply" i], [aria-label*="Application submitted" i]'
+    ) : null;
+    if (successBadge) return true;
+
+    const href = (window.location.href || '').toLowerCase();
+    const isPostApplyUrl = isApplyWizardUrl() && (href.includes('post-apply') || href.includes('/confirmation'));
+
+    // Exclude job description panes so job text never triggers false confirmation
+    let rawText = '';
+    if (scope === document || scope === document.body) {
+      const clone = document.body ? document.body.cloneNode(true) : null;
+      if (clone) {
+        clone.querySelectorAll('#jobDescriptionText, .jobsearch-jobDescriptionText, #jobsearch-ViewjobPaneWrapper, .job_seen_beacon').forEach(el => el.remove());
+        rawText = clone.innerText || clone.textContent || '';
+      }
+    } else {
+      rawText = scope.innerText || scope.textContent || '';
+    }
+    const text = rawText.toLowerCase();
+
+    if (isPostApplyUrl && text.trim().length > 20 && !text.includes('something went wrong') && !text.includes('try again')) {
+      return true;
+    }
 
     const confirmations = [
       'your application has been submitted',
+      'your application was submitted',
+      'application has been submitted',
       'application submitted',
       'your application was sent',
       'application has been sent',
       'you applied to this job',
-      'thank you for applying',
-      'successfully applied'
+      'you applied for this job',
+      'successfully applied',
+      'application received'
     ];
 
     if (confirmations.some(c => text.includes(c))) {
       return true;
     }
 
-    const successBadge = scope.querySelector('[data-testid="ia-SuccessView"], .ia-SuccessView, [aria-label*="Application submitted"]');
-    if (successBadge) return true;
+    if (isApplyWizardUrl() && text.includes('thank you for applying')) {
+      return true;
+    }
 
+    return false;
+  }
+
+  function checkAndReportSubmission(containerArg) {
+    const scope = containerArg || window.SpeedFillMatcher?.getAppContainer() || document.body;
+    if (isApplicationSubmitted(scope)) {
+      reportApplicationSubmitted();
+      return true;
+    }
     return false;
   }
 
@@ -929,6 +1157,8 @@
 
   // Handle active user interaction: protect specifically focused/edited inputs
   function handleUserInteractionStart(e) {
+    lastUserActivityAt = Date.now();
+    consecutiveStuckPolls = 0;
     const target = e.target;
     if (!target) return;
     if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT') {
@@ -937,6 +1167,8 @@
   }
 
   function handleUserManualInput(e) {
+    lastUserActivityAt = Date.now();
+    consecutiveStuckPolls = 0;
     if (e && !e.isTrusted) return;
 
     const el = e.target;
@@ -991,12 +1223,25 @@
    * Autonomous fill & advance on current application step
    */
   function fillCurrentForm() {
-    const prof = activeProfile;
+    if (isAuthOrLoginPage()) {
+      if (!hasNotifiedAuth && isApplyWizardUrl()) {
+        hasNotifiedAuth = true;
+        sendRuntimeMessageSafe({ action: 'APPLICATION_AUTH_REQUIRED' });
+      }
+      return 0;
+    }
+    hasNotifiedAuth = false;
+
     const container = window.SpeedFillMatcher?.getAppContainer() || document.querySelector('[data-testid="ia-container"], #ia-container, div[role="dialog"]');
+    if (checkAndReportSubmission(container)) {
+      return 0;
+    }
+
+    const prof = activeProfile;
     if (!container || !prof) return 0;
 
-    if (isApplicationSubmitted(container)) {
-      return 0;
+    if (isApplyWizardUrl() || window !== window.top) {
+      sendRuntimeMessageSafe({ action: 'APPLICATION_PROGRESS', status: 'in_progress' });
     }
 
     extractJobDetailsEarly(container);
@@ -1120,6 +1365,10 @@
 
   // Autonomous step execution (fill + wait + advance/submit)
   async function handleStepFillAndAdvance(profile, settings) {
+    if (isAuthOrLoginPage()) {
+      return { handled: true, action: 'auth_required' };
+    }
+
     const prof = profile || activeProfile;
     const container = window.SpeedFillMatcher?.getAppContainer() || document.querySelector('[data-testid="ia-container"], #ia-container, div[role="dialog"], form');
     if (!container) return { handled: false, reason: 'no_container' };
@@ -1129,6 +1378,7 @@
     }
 
     if (isApplicationSubmitted(container)) {
+      await reportApplicationSubmitted();
       closeModal();
       return { handled: true, action: 'submitted' };
     }
@@ -1138,6 +1388,7 @@
     await new Promise(r => setTimeout(r, delay));
 
     if (isApplicationSubmitted(container)) {
+      await reportApplicationSubmitted();
       closeModal();
       return { handled: true, action: 'submitted', filled };
     }
@@ -1145,6 +1396,9 @@
     const submitClicked = clickSubmitButton(container);
     if (submitClicked) {
       await new Promise(r => setTimeout(r, 1500));
+      if (isApplicationSubmitted(container)) {
+        await reportApplicationSubmitted();
+      }
       return { handled: true, action: 'submitted', filled };
     }
 
@@ -1171,9 +1425,19 @@
     }
   }
 
+  function shouldTopFrameSkipMessage() {
+    if (window !== window.top) return false;
+    if (isApplyWizardUrl()) return false;
+    const hasApplyIframe = Boolean(document.querySelector('iframe[name*="indeedapply"], iframe[id*="indeedapply"], iframe[src*="smartapply"], iframe[src*="indeedapply"], div[role="dialog"] iframe'));
+    if (hasApplyIframe) return true;
+    const explicitLocal = document.querySelector('[data-testid="ia-container"], #ia-container, [data-testid="ia-modal"], [data-testid="ia-JobApplication"]');
+    return !explicitLocal;
+  }
+
   // Cross-frame runtime message listener
   chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     if (request.action === 'IA_FILL_AND_ADVANCE') {
+      if (shouldTopFrameSkipMessage()) return false;
       handleStepFillAndAdvance(request.profile, request.settings)
         .then(res => sendResponse(res))
         .catch(err => sendResponse({ handled: false, error: err.message }));
@@ -1181,21 +1445,82 @@
     }
 
     if (request.action === 'IA_CHECK_STATUS') {
+      if (shouldTopFrameSkipMessage()) return false;
       const container = window.SpeedFillMatcher?.getAppContainer() || document.querySelector('[data-testid="ia-container"], #ia-container, div[role="dialog"], form');
+      const submitted = isApplicationSubmitted(container);
+      if (submitted) reportApplicationSubmitted();
       sendResponse({
         hasContainer: !!container,
-        isSubmitted: isApplicationSubmitted(container),
+        isSubmitted: submitted,
         hasCaptcha: checkCaptcha()
       });
       return true;
     }
 
     if (request.action === 'IA_CLOSE_MODAL') {
+      if (shouldTopFrameSkipMessage()) return false;
       closeModal();
       sendResponse({ ok: true });
       return true;
     }
   });
+
+  // Watch manual Submit Application clicks so standalone/manual submissions are also tracked
+  document.addEventListener('click', (e) => {
+    if (!e.isTrusted) return;
+    lastUserActivityAt = Date.now();
+    consecutiveStuckPolls = 0;
+
+    const btn = e.target?.closest?.('button, a[role="button"], input[type="submit"], div[role="button"]');
+    if (!btn || window.SpeedFillMatcher?.isInsideExcludedContainer?.(btn)) return;
+    const testId = (btn.getAttribute('data-testid') || '').toLowerCase();
+    const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+    const text = (btn.textContent || btn.innerText || btn.value || '').toLowerCase().trim();
+    if (!text.includes('feedback') && !text.includes('report') && (
+      testId.includes('submit') || aria.includes('submit') ||
+      text === 'submit your application' || text === 'submit application' ||
+      text.includes('submit your application') || text.includes('submit application')
+    )) {
+      extractJobDetailsEarly();
+      sendRuntimeMessageSafe({ action: 'APPLICATION_PROGRESS', status: 'submitting' });
+      startPostSubmitWatcher();
+    }
+  }, true);
+
+  // Monitor standalone apply wizard pages for stuck unresolved questions during active Auto-Apply sessions
+  function startApplyWizardStuckMonitor() {
+    if (window !== window.top || !isApplyWizardUrl()) return;
+    if (window._iaStuckMonitorInterval) clearInterval(window._iaStuckMonitorInterval);
+
+    window._iaStuckMonitorInterval = setInterval(() => {
+      if (hasReportedApplication || hasReportedStuck || isAuthOrLoginPage() || checkCaptcha()) {
+        consecutiveStuckPolls = 0;
+        return;
+      }
+
+      const container = window.SpeedFillMatcher?.getAppContainer() || document.body;
+      if (checkAndReportSubmission(container)) {
+        clearInterval(window._iaStuckMonitorInterval);
+        return;
+      }
+
+      const unmatched = checkUnmatchedUnfilledFields(container);
+      const idleMs = Date.now() - lastUserActivityAt;
+      if (unmatched > 0 && idleMs > 18000) {
+        consecutiveStuckPolls++;
+        if (consecutiveStuckPolls >= 5) {
+          chrome.storage.local.get(['autoApplySession'], (res) => {
+            if (res?.autoApplySession?.isRunning && !hasReportedApplication && !hasReportedStuck) {
+              hasReportedStuck = true;
+              sendRuntimeMessageSafe({ action: 'APPLICATION_STUCK', reason: 'unresolved_fields' });
+            }
+          });
+        }
+      } else {
+        consecutiveStuckPolls = 0;
+      }
+    }, 2000);
+  }
 
   // Setup autonomous MutationObserver
   function setupDOMObserver() {
@@ -1221,6 +1546,7 @@
         clearTimeout(window._speedfillTimer);
         window._speedfillTimer = setTimeout(() => {
           const container = window.SpeedFillMatcher?.getAppContainer() || document.querySelector('[data-testid="ia-container"], #ia-container, div[role="dialog"]');
+          if (checkAndReportSubmission(container)) return;
           if (container) {
             fillCurrentForm();
           }
@@ -1235,8 +1561,11 @@
   }
 
   // Initialization & autonomous start
+  checkAndReportSubmission();
   loadProfile(() => {
     setupDOMObserver();
+    startApplyWizardStuckMonitor();
+    setTimeout(checkAndReportSubmission, 200);
     setTimeout(fillCurrentForm, 200);
     setTimeout(fillCurrentForm, 600);
     setTimeout(fillCurrentForm, 1200);

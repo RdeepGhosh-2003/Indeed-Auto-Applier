@@ -5,16 +5,57 @@
  */
 
 (function() {
-  // CRITICAL GUARD: Only run the crawler engine in the TOP browser window.
-  // Child iframes (tracking, ads, smart-apply) must NEVER scan cards or control crawl sessions.
+  // CRITICAL GUARD: Only run the crawler engine in the TOP browser window on search/job pages.
+  // Child iframes and standalone application/auth pages (smartapply.indeed.com, secure.indeed.com) must NEVER crawl.
   if (window !== window.top) {
     console.log('[Indeed Auto-Applier] Child frame detected; skipping crawler engine.');
+    return;
+  }
+
+  const currentHref = (window.location.href || '').toLowerCase();
+  if (
+    window.SpeedFillMatcher?.isApplyWizardUrl?.(currentHref) ||
+    currentHref.includes('smartapply.indeed.com') ||
+    currentHref.includes('indeedapply.com') ||
+    currentHref.includes('secure.indeed.com') ||
+    currentHref.includes('/beta/indeedapply') ||
+    currentHref.includes('/post-apply')
+  ) {
+    console.log('[Indeed Auto-Applier] Application/auth page detected; skipping crawler engine.');
     return;
   }
 
   let isRunning = false;
   let isHalted = false;
   let processedJks = new Set();
+
+  function sendMessageAsync(payload, timeoutMs = 4000) {
+    return new Promise((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          resolve(null);
+        }
+      }, timeoutMs);
+      try {
+        chrome.runtime.sendMessage(payload, (resp) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (chrome.runtime.lastError) resolve(null);
+          else resolve(resp || null);
+        });
+      } catch (_) {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(null);
+        }
+      }
+    });
+  }
+
   // Load and persist processed job keys across pagination / page reloads
   async function loadProcessedJks() {
     try {
@@ -27,16 +68,7 @@
 
   async function persistProcessedJk(jk) {
     processedJks.add(jk);
-    try {
-      const data = await chrome.storage.local.get(['autoApplySession']);
-      if (data?.autoApplySession) {
-        if (!data.autoApplySession.processedJks) data.autoApplySession.processedJks = [];
-        if (!data.autoApplySession.processedJks.includes(jk)) {
-          data.autoApplySession.processedJks.push(jk);
-          await chrome.storage.local.set({ autoApplySession: data.autoApplySession });
-        }
-      }
-    } catch (_) {}
+    await sendMessageAsync({ action: 'MARK_PROCESSED_JK', jk });
   }
 
 
@@ -216,17 +248,19 @@
   // Inspect Apply Button type in details pane
   function inspectApplyButton(detailsPane) {
     const scope = detailsPane || document;
+    const isVisible = (el) => Boolean(el && (el.offsetWidth > 0 || el.offsetHeight > 0));
 
     const allClickables = Array.from(scope.querySelectorAll('button, a, div[role="button"], input[type="button"], input[type="submit"]'))
-      .filter(el => el.offsetWidth > 0 && el.offsetHeight > 0);
+      .filter(isVisible);
 
     // 1. Check for "Apply with Indeed" / "Easily apply" / "Apply now" FIRST
-    const indeedSelector = scope.querySelector(
-      '#indeedApplyButton, button[id="indeedApplyButton"], [data-testid*="indeedApply"], [data-indeed-apply="true"], button[aria-label*="Apply with Indeed"], button[aria-label*="Easily apply"], button[aria-label*="Apply now"]'
-    );
+    const indeedSelector = Array.from(scope.querySelectorAll(
+      '#indeedApplyButton, button[id="indeedApplyButton"], [data-testid="viewjob-indeed-apply"], [data-testid*="indeed-apply" i], [data-testid*="indeedApply" i], [data-indeed-apply="true"], a[href*="smartapply.indeed.com"], a[href*="indeedapply"], button[aria-label*="Apply with Indeed" i], button[aria-label*="Easily apply" i], button[aria-label*="Apply now" i], a[aria-label*="Apply with Indeed" i]'
+    )).find(isVisible);
 
     if (indeedSelector) {
-      return { type: 'indeed_apply', element: indeedSelector };
+      const url = indeedSelector.href || indeedSelector.closest('a')?.href || indeedSelector.querySelector('a')?.href || '';
+      return { type: 'indeed_apply', element: indeedSelector, url };
     }
 
     const indeedByText = allClickables.find(el => {
@@ -238,13 +272,14 @@
     });
 
     if (indeedByText) {
-      return { type: 'indeed_apply', element: indeedByText };
+      const url = indeedByText.href || indeedByText.closest('a')?.href || indeedByText.querySelector('a')?.href || '';
+      return { type: 'indeed_apply', element: indeedByText, url };
     }
 
     // 2. Check for "Apply on company site"
-    const companySiteSelector = scope.querySelector(
+    const companySiteSelector = Array.from(scope.querySelectorAll(
       'a[aria-label*="Apply on company site" i], a[aria-label*="Apply on employer site" i], #applyButtonLinkContainer a, a[id="applyButtonLinkContainer"], [data-testid="apply-button"] a'
-    );
+    )).find(isVisible);
 
     if (companySiteSelector) {
       const url = companySiteSelector.href || window.location.href;
@@ -301,24 +336,75 @@
     return document.querySelector('#jobDescriptionText, .jobsearch-jobDescriptionText, [data-testid="jobDescriptionText"]');
   }
 
-  // Execute Indeed Apply wizard flow with cross-frame coordination
-  async function executeIndeedApplication(profile, settings) {
-    log('Waiting for application wizard modal/frame to load...', 'info');
-    await sleep(2000);
+  // Execute Indeed Apply wizard flow across new-tab smartapply, modal, and cross-origin iframe
+  async function executeIndeedApplication(profile, settings, applyContext = {}) {
+    log('Waiting for application wizard tab/modal to load...', 'info');
+    await sleep(1600);
 
-    const maxSteps = 18;
-    let stepCount = 0;
+    const maxIterations = 90;
+    let iteration = 0;
     let consecutiveStuckSteps = 0;
+    let openedFallbackTab = false;
+    let loggedTabMode = false;
+    let loggedAuthNotice = false;
 
-    while (stepCount < maxSteps) {
+    while (iteration < maxIterations) {
       if (isHalted) return { success: false, reason: 'halted' };
-      stepCount++;
+      iteration++;
+
+      // 0. Check background status for new-tab / cross-tab smartapply progress & completion
+      if (applyContext.applyId) {
+        const appStatus = await sendMessageAsync({ action: 'GET_APPLICATION_STATUS', applyId: applyContext.applyId }, 2500);
+        if (appStatus?.status === 'applied') {
+          log('🎉 Confirmation detected: Application submitted & counted!', 'success');
+          return { success: true, alreadyRecorded: true };
+        }
+        if (appStatus?.status === 'closed') {
+          log('⚠️ Application tab closed before confirmation was detected.', 'warning');
+          return { success: false, reason: 'tab_closed' };
+        }
+        if (appStatus?.status === 'stuck') {
+          log('⚠️ Application wizard stuck on unresolved questions.', 'warning');
+          return { success: false, reason: 'unresolved_fields' };
+        }
+        if (appStatus?.status === 'auth_required') {
+          if (!loggedAuthNotice) {
+            log('🔐 Indeed sign-in required in application tab. Waiting for sign-in...', 'warning');
+            loggedAuthNotice = true;
+          }
+          const idleMs = Date.now() - (appStatus.lastActivityAt || Date.now());
+          if (idleMs > 120000) {
+            await sendMessageAsync({ action: 'CLOSE_PENDING_APPLY_TAB', applyId: applyContext.applyId });
+            return { success: false, reason: 'auth_required' };
+          }
+          await sleep(2000);
+          continue;
+        }
+        if (appStatus?.status === 'in_progress') {
+          if (!loggedTabMode) {
+            log('📝 Filling application in smartapply tab...', 'info');
+            loggedTabMode = true;
+          }
+          const idleMs = Date.now() - (appStatus.lastActivityAt || Date.now());
+          if (idleMs > 60000) {
+            log('⚠️ Application tab timed out without progress. Saving for manual review.', 'warning');
+            await sendMessageAsync({ action: 'CLOSE_PENDING_APPLY_TAB', applyId: applyContext.applyId });
+            return { success: false, reason: 'unresolved_fields' };
+          }
+          await sleep(1500);
+          continue;
+        }
+      }
 
       let handled = false;
+      const iframes = Array.from(document.querySelectorAll('iframe[name*="indeedapply"], iframe[id*="indeedapply"], iframe[src*="smartapply"], iframe[src*="indeedapply"], div[role="dialog"] iframe'));
 
-      // 1. Try local window.top execution first (if modal is in parent DOM)
+      // 1. Try local window.top execution ONLY if an actual inline apply container (not an iframe wrapper) exists
       try {
-        const localContainer = window.SpeedFillMatcher?.getAppContainer() || document.querySelector('[data-testid="ia-container"], #ia-container, div[role="dialog"]');
+        const explicitLocal = document.querySelector('[data-testid="ia-container"], #ia-container, [data-testid="ia-modal"], [data-testid="ia-JobApplication"]');
+        const dialogLocal = (!explicitLocal && iframes.length === 0) ? document.querySelector('div[role="dialog"][aria-modal="true"]') : null;
+        const localContainer = explicitLocal || (dialogLocal && dialogLocal.querySelector('input, select, textarea') ? dialogLocal : null);
+
         if (localContainer && window.IndeedAutoFormFiller) {
           if (window.IndeedAutoFormFiller.checkCaptcha()) {
             playAudioChime();
@@ -330,14 +416,14 @@
 
           if (window.IndeedAutoFormFiller.isApplicationSubmitted(localContainer)) {
             log('🎉 Confirmation detected: Application has been submitted!', 'success');
-            await sleep(1500);
+            await sleep(1200);
             window.IndeedAutoFormFiller.closeModal();
             return { success: true };
           }
 
           const fillRes = window.IndeedAutoFormFiller.fillCurrentForm();
           if (fillRes > 0) {
-            log(`Step ${stepCount}: Auto-filled ${fillRes} fields.`, 'info');
+            log(`Step ${iteration}: Auto-filled ${fillRes} fields.`, 'info');
           }
           await humanDelay(settings?.stepDelayMs || 1000);
 
@@ -360,19 +446,13 @@
         console.warn('[Auto-Applier] Local wizard step error:', localErr);
       }
 
-      // 2. If not handled locally, broadcast to active application subframes (e.g. smart-apply iframe)
-      if (!handled) {
+      // 2. If not handled locally and an iframe is present, broadcast to active application subframes
+      if (!handled && iframes.length > 0) {
         try {
-          const response = await new Promise((resolve) => {
-            chrome.runtime.sendMessage({
-              action: 'FORWARD_TO_ACTIVE_TAB',
-              message: { action: 'IA_FILL_AND_ADVANCE', profile, settings }
-            }, (resp) => {
-              if (chrome.runtime.lastError) resolve(null);
-              else resolve(resp);
-            });
-            setTimeout(() => resolve(null), 3000);
-          });
+          const response = await sendMessageAsync({
+            action: 'FORWARD_TO_ACTIVE_TAB',
+            message: { action: 'IA_FILL_AND_ADVANCE', profile, settings }
+          }, 3000);
 
           if (response && response.handled) {
             if (response.action === 'submitted') {
@@ -384,7 +464,7 @@
               await sleep(4000);
               handled = true;
             } else if (response.action === 'advanced') {
-              log(`Step ${stepCount}: Auto-filled ${response.filled || 0} fields & advanced in application frame.`, 'info');
+              log(`Step ${iteration}: Auto-filled ${response.filled || 0} fields & advanced in application frame.`, 'info');
               await sleep(1500);
               handled = true;
             }
@@ -392,26 +472,35 @@
         } catch (frameErr) {
           console.warn('[Auto-Applier] Frame messaging error:', frameErr);
         }
-      }
 
-      // 3. Inspect iframes directly for submission confirmation
-      const iframes = Array.from(document.querySelectorAll('iframe[name*="indeedapply"], iframe[id*="indeedapply"], iframe[src*="smartapply"], iframe[src*="indeedapply"], div[role="dialog"] iframe'));
-      for (const iframe of iframes) {
-        try {
-          const idoc = iframe.contentDocument || iframe.contentWindow?.document;
-          if (idoc && idoc.body) {
-            const subSubmitted = idoc.querySelector('.ia-Confirmation, [data-testid="ia-Confirmation"], [data-testid*="success"]');
-            if (subSubmitted || idoc.body.innerText.toLowerCase().includes('application submitted') || idoc.body.innerText.toLowerCase().includes('you applied')) {
-              log('🎉 Confirmation detected in iframe: Application submitted!', 'success');
-              return { success: true };
+        // Inspect same-origin iframes directly if accessible
+        for (const iframe of iframes) {
+          try {
+            const idoc = iframe.contentDocument || iframe.contentWindow?.document;
+            if (idoc && idoc.body) {
+              const subSubmitted = idoc.querySelector('.ia-Confirmation, [data-testid="ia-Confirmation"], [data-testid="ia-SuccessView"], [data-testid*="success"]');
+              if (subSubmitted || idoc.body.innerText.toLowerCase().includes('application submitted') || idoc.body.innerText.toLowerCase().includes('you applied')) {
+                log('🎉 Confirmation detected in iframe: Application submitted!', 'success');
+                return { success: true };
+              }
             }
-          }
-        } catch (_) {}
+          } catch (_) {}
+        }
       }
 
-      if (window.IndeedAutoFormFiller?.isApplicationSubmitted()) {
-        window.IndeedAutoFormFiller.closeModal();
-        return { success: true };
+      // 3. Fallback: if target="_blank" click did not open a tab or modal/iframe, open applyHref via background
+      if (!handled && iframes.length === 0 && !openedFallbackTab && iteration >= 2 && applyContext.applyHref && /^https?:\/\//i.test(applyContext.applyHref)) {
+        openedFallbackTab = true;
+        const openRes = await sendMessageAsync({
+          action: 'OPEN_APPLY_TAB',
+          applyId: applyContext.applyId,
+          url: applyContext.applyHref
+        }, 3000);
+        if (openRes?.opened) {
+          log('🔗 Opened smartapply application tab via fallback...', 'info');
+          await sleep(1500);
+          continue;
+        }
       }
 
       if (handled) {
@@ -428,11 +517,6 @@
         }
         await sleep(1800);
       }
-    }
-
-    if (window.IndeedAutoFormFiller?.isApplicationSubmitted()) {
-      window.IndeedAutoFormFiller.closeModal();
-      return { success: true };
     }
 
     window.IndeedAutoFormFiller?.closeModal();
@@ -458,7 +542,7 @@
     }
     await persistProcessedJk(jk);
 
-    chrome.runtime.sendMessage({ action: 'UPDATE_STATS', delta: { scanned: 1 } }).catch(() => {});
+    await sendMessageAsync({ action: 'UPDATE_STATS', delta: { scanned: 1 } });
 
     // Click card to open right-side details
     const clickable = card.querySelector('h2.jobTitle a, a.jcs-JobTitle, a[data-jk], h2 a') || card;
@@ -484,7 +568,7 @@
     const paneText = viewPane ? (viewPane.innerText || viewPane.textContent || '') : '';
     const descText = descEl ? (descEl.innerText || descEl.textContent || '') : '';
     const description = `${paneText}\n${descText}`.trim();
-    const jobUrl = window.location.href;
+    const jobUrl = (jk && !jk.startsWith('job_')) ? `https://in.indeed.com/viewjob?jk=${jk}` : window.location.href;
 
     log(`🔍 Inspecting: "${jobTitle}" at "${company}" (${location})`, 'info');
 
@@ -496,7 +580,7 @@
       const matchedBlocked = blockedTokens.find(token => compLower.includes(token));
       if (matchedBlocked) {
         log(`⏭️ Skipped: "${jobTitle}" at "${company}" matches blocked company filter ("${matchedBlocked}").`, 'info');
-        chrome.runtime.sendMessage({ action: 'UPDATE_STATS', delta: { skipped: 1, reason: 'company' } }).catch(() => {});
+        await sendMessageAsync({ action: 'UPDATE_STATS', delta: { skipped: 1, reason: 'company' } });
         card.style.border = originalBorder;
         return 'skipped_company';
       }
@@ -524,7 +608,7 @@
 
     if (matchedBlacklist) {
       log(`⏭️ Skipped: "${jobTitle}" matches blacklist keyword "${matchedBlacklist}".`, 'info');
-      chrome.runtime.sendMessage({ action: 'UPDATE_STATS', delta: { skipped: 1, reason: 'blacklist' } }).catch(() => {});
+      await sendMessageAsync({ action: 'UPDATE_STATS', delta: { skipped: 1, reason: 'blacklist' } });
       card.style.border = originalBorder;
       return 'skipped_blacklist';
     }
@@ -556,7 +640,7 @@
 
       if (!isRemote && !isCityMatch) {
         log(`⏭️ Skipped: "${jobTitle}" at "${location}" is outside target location and not Remote.`, 'info');
-        chrome.runtime.sendMessage({ action: 'UPDATE_STATS', delta: { skipped: 1, reason: 'location' } }).catch(() => {});
+        await sendMessageAsync({ action: 'UPDATE_STATS', delta: { skipped: 1, reason: 'location' } });
         card.style.border = originalBorder;
         return 'skipped_location';
       }
@@ -569,7 +653,7 @@
     if (sal) {
       if (sal.maxMonthly < minSalaryFloor) {
         log(`⏭️ Skipped: "${jobTitle}" salary range (₹${sal.minMonthly.toLocaleString()} - ₹${sal.maxMonthly.toLocaleString()}/mo) below ₹${minSalaryFloor.toLocaleString()} floor.`, 'info');
-        chrome.runtime.sendMessage({ action: 'UPDATE_STATS', delta: { skipped: 1, reason: 'salary' } }).catch(() => {});
+        await sendMessageAsync({ action: 'UPDATE_STATS', delta: { skipped: 1, reason: 'salary' } });
         card.style.border = originalBorder;
         return 'skipped_salary';
       }
@@ -582,7 +666,7 @@
     // If experience is explicitly required and exceeds user experience -> SKIP!
     if (reqExp !== null && reqExp > userExp) {
       log(`⏭️ Skipped: "${jobTitle}" requires ${reqExp}+ years of experience (Your profile: ${userExp} yr).`, 'info');
-      chrome.runtime.sendMessage({ action: 'UPDATE_STATS', delta: { skipped: 1, reason: 'experience' } }).catch(() => {});
+      await sendMessageAsync({ action: 'UPDATE_STATS', delta: { skipped: 1, reason: 'experience' } });
       card.style.border = originalBorder;
       return 'skipped_experience';
     }
@@ -590,7 +674,7 @@
     // If experience is unlisted and user explicitly requested to skip
     if (reqExp === null && settings?.unlistedExpAction === 'skip') {
       log(`⏭️ Skipped: "${jobTitle}" has no experience requirement listed (Policy: Skip).`, 'info');
-      chrome.runtime.sendMessage({ action: 'UPDATE_STATS', delta: { skipped: 1, reason: 'experience' } }).catch(() => {});
+      await sendMessageAsync({ action: 'UPDATE_STATS', delta: { skipped: 1, reason: 'experience' } });
       card.style.border = originalBorder;
       return 'skipped_unlisted_exp';
     }
@@ -599,7 +683,7 @@
     if (/\b(senior|sr\.|lead|manager|principal|architect|director|head of)\b/i.test(jobTitle) &&
         !/\b(executive|assistant|junior|jr\.|trainee|associate)\b/i.test(jobTitle)) {
       log(`⏭️ Skipped: "${jobTitle}" is a senior/managerial role.`, 'info');
-      chrome.runtime.sendMessage({ action: 'UPDATE_STATS', delta: { skipped: 1, reason: 'senior' } }).catch(() => {});
+      await sendMessageAsync({ action: 'UPDATE_STATS', delta: { skipped: 1, reason: 'senior' } });
       card.style.border = originalBorder;
       return 'skipped_senior';
     }
@@ -613,30 +697,50 @@
     if (applyInfo.type === 'indeed_apply') {
       if (reqExp === null && settings?.unlistedExpAction === 'save') {
         log(`📋 Experience unlisted: Saving "${jobTitle}" for manual review as configured.`, 'info');
-        chrome.runtime.sendMessage({
+        await sendMessageAsync({
           action: 'SAVE_JOB',
           job: { jk, title: jobTitle, company, location, salary: salaryText, url: jobUrl, reason: 'Unlisted Experience (Manual Review)' }
-        }).catch(() => {});
+        });
         card.style.border = originalBorder;
         return 'saved_unlisted_exp';
       }
 
       log(`🚀 "Apply with Indeed" found! Triggering application for "${jobTitle}"...`, 'info');
+      const prepRes = await sendMessageAsync({
+        action: 'PREPARE_APPLICATION',
+        job: { jk, title: jobTitle, company, location, salary: salaryText, url: jobUrl },
+        applyHref: applyInfo.url || ''
+      });
       triggerClick(applyInfo.element);
 
-      const result = await executeIndeedApplication(profile, settings);
+      let result = await executeIndeedApplication(profile, settings, {
+        applyId: prepRes?.applyId || null,
+        applyHref: applyInfo.url || ''
+      });
+
+      if (!result.success && prepRes?.applyId) {
+        const finalStatus = await sendMessageAsync({ action: 'GET_APPLICATION_STATUS', applyId: prepRes.applyId }, 2000);
+        if (finalStatus?.status === 'applied') {
+          result = { success: true, alreadyRecorded: true };
+        }
+      }
+
       if (result.success) {
-        chrome.runtime.sendMessage({
-          action: 'JOB_APPLIED',
-          job: { jk, title: jobTitle, company, location, salary: salaryText, url: jobUrl }
-        }).catch(() => {});
+        if (!result.alreadyRecorded) {
+          await sendMessageAsync({
+            action: 'JOB_APPLIED',
+            job: { jk, title: jobTitle, company, location, salary: salaryText, url: jobUrl, applyUrl: applyInfo.url || '' }
+          });
+        }
       } else {
         const failDetail = result.reason === 'unresolved_fields' ? 'Unresolved Questions' :
                            result.reason === 'max_steps_exceeded' ? 'Multi-Step Limit' :
+                           result.reason === 'tab_closed' ? 'Application Tab Closed' :
+                           result.reason === 'auth_required' ? 'Sign-In Required' :
                            (result.reason || 'Manual Review');
         log(`⚠️ Could not auto-complete application for "${jobTitle}" (${failDetail}).`, 'warning');
         log(`📋 Auto-saving to "Saved Jobs" for manual completion so opportunity is not lost!`, 'info');
-        chrome.runtime.sendMessage({
+        await sendMessageAsync({
           action: 'SAVE_JOB',
           job: {
             jk,
@@ -647,7 +751,7 @@
             url: jobUrl,
             reason: `⚠️ Incomplete: ${failDetail}`
           }
-        }).catch(() => {});
+        });
       }
       card.style.border = originalBorder;
       return result.success ? 'applied' : 'saved_incomplete';
@@ -657,22 +761,22 @@
     if (applyInfo.type === 'company_site') {
       if (settings?.easyApplyOnly) {
         log(`⏭️ Skipped: "${jobTitle}" requires application on external company site (Easy Apply Only mode active).`, 'info');
-        chrome.runtime.sendMessage({ action: 'UPDATE_STATS', delta: { skipped: 1, reason: 'easy_apply' } }).catch(() => {});
+        await sendMessageAsync({ action: 'UPDATE_STATS', delta: { skipped: 1, reason: 'easy_apply' } });
         card.style.border = originalBorder;
         return 'skipped_external';
       }
       log(`📋 Criteria matched! Saving company site job: "${jobTitle}" at "${company}".`, 'info');
-      chrome.runtime.sendMessage({
+      await sendMessageAsync({
         action: 'SAVE_JOB',
         job: { jk, title: jobTitle, company, location, salary: salaryText, url: applyInfo.url || jobUrl, reason: 'Criteria Matched (Company Site)' }
-      }).catch(() => {});
+      });
       card.style.border = originalBorder;
       return 'saved_company_site';
     }
 
     // Subcase C: Unrecognized / expired apply button -> SKIP (do not keep saving unknown jobs)
     log(`⏭️ Skipped: Unrecognized or inactive apply button for "${jobTitle}".`, 'info');
-    chrome.runtime.sendMessage({ action: 'UPDATE_STATS', delta: { skipped: 1, reason: 'unrecognized' } }).catch(() => {});
+    await sendMessageAsync({ action: 'UPDATE_STATS', delta: { skipped: 1, reason: 'unrecognized' } });
     card.style.border = originalBorder;
     return 'skipped_unrecognized';
   }
@@ -723,6 +827,7 @@
     }
 
     if (!auth || !auth.isAllowed) {
+      if (auth?.reason === 'application_page') return;
       console.log(`[Indeed Auto-Applier] Tab #${auth?.tabId} is waiting (session designated tab is #${auth?.sessionTabId}). Retrying in 3s...`);
       setTimeout(() => {
         if (!isRunning) runCrawlLoop();
@@ -756,7 +861,7 @@
         // 1. Overall session goal reached
         if (totalProcessed >= maxJobs) {
           log(`🎯 Session goal reached (${totalProcessed}/${maxJobs} jobs processed).`, 'success');
-          chrome.runtime.sendMessage({ action: 'SESSION_COMPLETED', summary: currentStats }).catch(() => {});
+          await sendMessageAsync({ action: 'SESSION_COMPLETED', summary: currentStats });
           updateFloatingPill(`🎉 Completed ${totalProcessed} jobs (${currentStats.applied || 0} applied, ${currentStats.saved || 0} saved)!`, true);
           break;
         }
@@ -764,7 +869,7 @@
         // 2. Overall scan ceiling reached
         if (currentStats.scanned >= maxScanCeiling) {
           log(`🏁 Scan limit reached (${currentStats.scanned} scanned, ${totalProcessed} processed).`, 'warning');
-          chrome.runtime.sendMessage({ action: 'SESSION_COMPLETED', summary: currentStats }).catch(() => {});
+          await sendMessageAsync({ action: 'SESSION_COMPLETED', summary: currentStats });
           updateFloatingPill(`🏁 Finished: ${totalProcessed} jobs (${currentStats.applied || 0} applied, ${currentStats.saved || 0} saved)!`, true);
           break;
         }
@@ -835,7 +940,7 @@
 
         if (postTotal >= maxJobs) {
           log(`🎯 Session goal reached (${postTotal}/${maxJobs} jobs processed).`, 'success');
-          chrome.runtime.sendMessage({ action: 'SESSION_COMPLETED', summary: postStats }).catch(() => {});
+          await sendMessageAsync({ action: 'SESSION_COMPLETED', summary: postStats });
           updateFloatingPill(`🎉 Completed ${postTotal} jobs (${postStats.applied || 0} applied, ${postStats.saved || 0} saved)!`, true);
           break;
         }
@@ -847,7 +952,7 @@
           const finalStats = finalData.autoApplySession?.stats || postStats;
           const finalProcessed = (finalStats.applied || 0) + (finalStats.saved || 0);
           updateFloatingPill(`🏁 Finished: ${finalProcessed} jobs (${finalStats.applied || 0} applied, ${finalStats.saved || 0} saved)!`, true);
-          chrome.runtime.sendMessage({ action: 'SESSION_COMPLETED', summary: finalStats }).catch(() => {});
+          await sendMessageAsync({ action: 'SESSION_COMPLETED', summary: finalStats });
           break;
         }
       }

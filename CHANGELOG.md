@@ -8,6 +8,7 @@ This document serves as the permanent chronological reference for all updates, f
 
 | Version | Date & Timestamp | Type | Key Highlights |
 |---|---|---|---|
+| **`v1.2.2`** | 2026-12-08 20:40 IST | **Applied Job Counting & SmartApply Cross-Tab Tracking Fix** | Fixed applied jobs not incrementing: tracked `smartapply.indeed.com` `target="_blank"` new-tab flows via `pendingApply` & `chrome.tabs` lifecycle listeners; added submission/confirmation detection & `JOB_APPLIED` reporting in `form-filler.js` (covering auto-apply, manual submits, and `/post-apply` pages); prevented `applier.js` / `CHECK_CRAWLER_TAB` from crawling or stealing `session.tabId` on `smartapply.indeed.com`/`secure.indeed.com`; unmasked child iframe messaging; serialized storage updates with an async queue to eliminate stat overwrites. |
 | **`v1.2.1`** | 2026-10-01 23:45 IST | **Crawler Tab Lock Auto-Adoption & Unfreeze Fix** | Resolved crawler freeze on `Resuming active auto-apply session on page load...`: prioritized active Indeed tab in `handleStartAutoApply` to eliminate redundant tab spawning; upgraded `CHECK_CRAWLER_TAB` to automatically adopt active tabs if tab ID changes or previous tab closes; added resilient 5s timeout fallback and 3s retry loop to prevent silent crawler lockup. |
 | **`v1.2.0`** | 2026-09-17 12:55 IST | **Unified Multi-Role Search (Exact As Typed, No "OR")** | Updated search query engine to send the user's full target query (e.g. `Data Analyst, MIS Analyst, MIS Executive`) directly to Indeed without splitting or injecting boolean `OR`. Indeed's search bar shows all roles simultaneously exactly as entered, and the crawler searches and processes jobs across all roles in a single unified feed. |
 | **`v1.1.9`** | 2026-09-17 12:05 IST | **Sequential Multi-Role Rotation (No "OR")** | Completely removed boolean `OR` from Indeed search queries. Implemented sequential multi-role rotation: Indeed's search box cleanly displays one exact role at a time (`Data Analyst`, then `MIS Analyst`, then `MIS Executive`), dynamically splits the session quota evenly across roles, automatically navigates to the next role when quota or page limit is reached, and finishes cleanly upon total target completion. |
@@ -40,6 +41,19 @@ This document serves as the permanent chronological reference for all updates, f
 ---
 
 ## 🔍 Detailed Version Records
+
+### `v1.2.2` — Applied Job Counting & SmartApply Cross-Tab Tracking Fix
+- **Date**: December 8, 2026 (20:40 IST)
+- **Files Modified**: `scripts/background.js`, `scripts/matcher.js`, `scripts/form-filler.js`, `scripts/applier.js`, `popup/popup.js`, `manifest.json`, `CHANGELOG.md`.
+- **Root Cause Solved:**
+  - Live Indeed now renders the `"Apply with Indeed"` action as a `<a data-testid="viewjob-indeed-apply" target="_blank" href="https://smartapply.indeed.com/...">` link that opens a new tab instead of an in-page modal or iframe.
+  - `applier.js` waited only on local modal/iframe selectors in the search tab and timed out after 18s as `unresolved_fields`, auto-saving applied jobs as `⚠️ Incomplete` instead of counting them as `Applied ✅`.
+  - Meanwhile, `form-filler.js` filled and submitted applications on `smartapply.indeed.com` without ever reporting `JOB_APPLIED`, `applier.js` attempted to crawl inside `smartapply.indeed.com` and hijacked `session.tabId`, top-frame `form-filler.js` intercepted `IA_FILL_AND_ADVANCE` ahead of iframes, and concurrent storage writes (`persistProcessedJk` vs `updateSessionStats`) could overwrite `autoApplySession.stats`.
+- **What Was Added / Updated:**
+  1. **🔗 Cross-Tab SmartApply Coordination**: `applier.js` registers `PREPARE_APPLICATION` before clicking Apply, `background.js` tracks spawned `smartapply.indeed.com` / `secure.indeed.com` tabs via `chrome.tabs` listeners (`onCreated`, `onUpdated`, `onRemoved`), prevents crawler adoption of apply/auth tabs, provides a popup-blocker fallback (`OPEN_APPLY_TAB`), and closes & refocuses the search tab once applied.
+  2. **✅ Autonomous & Manual Submission Counting in `form-filler.js`**: Added `isApplyPageContext`, `isAuthOrLoginPage`, strengthened `isApplicationSubmitted`, post-submit polling (`startPostSubmitWatcher`), manual submit click capture, and deduplicated `JOB_APPLIED` reporting with `sessionStorage` metadata persistence across multi-step `smartapply` reloads.
+  3. **🔒 Serialized Storage Queue & Clean Incomplete Cleanup**: Added `enqueueStorageOp` in `background.js`, moved `processedJks` updates into `MARK_PROCESSED_JK`, awaited message acknowledgments in `applier.js`, and cleaned up any stale `⚠️ Incomplete` entry when a job completes.
+  4. **🪟 Unmasked Iframe Messaging**: Top-frame `form-filler.js` skips `IA_FILL_AND_ADVANCE` / `IA_CHECK_STATUS` when an application iframe is active or no local apply container is mounted.
 
 ### `v1.2.1` — Crawler Tab Lock Auto-Adoption & Unfreeze Fix
 - **Date**: October 1, 2026 (23:45 IST)
