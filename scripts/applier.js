@@ -28,6 +28,7 @@
   let isRunning = false;
   let isStartingCrawl = false;
   let isHalted = false;
+  let activeRunId = 0;
   let processedJks = new Set();
 
   function sendMessageAsync(payload, timeoutMs = 4000) {
@@ -1577,6 +1578,10 @@
       targetUrl
     }, 8000);
 
+    if (startRes?.cancelled) {
+      return { status: 'cancelled', reason: 'halted' };
+    }
+
     if (!startRes || !startRes.checkId) {
       return { status: 'failed', reason: 'error', detail: 'Could not start external site verification' };
     }
@@ -1697,6 +1702,11 @@
         if (!raw) return '';
         try { return new URL(raw, window.location.origin).href; } catch (_) { return raw; }
       };
+      const isExtRedirectHref = (raw) => {
+        if (!raw) return false;
+        return /(?:indeed\.com|indeed\.co\.[a-z]{2})\/(?:rc\/clk|m\/clk|clk|pagead\/a?clk|applystart|leaving|redirect)(?:\/|\?|$)/i.test(String(raw)) ||
+               /^\/(?:rc\/clk|m\/clk|clk|pagead\/a?clk|applystart|leaving|redirect)(?:\/|\?|$)/i.test(String(raw));
+      };
       if (root.querySelector('#indeedApplyButton, [data-testid="viewjob-indeed-apply"], [data-testid*="indeed-apply" i], [data-indeed-apply="true"], a[href*="smartapply.indeed.com"], a[href*="indeedapply"]')) {
         const el = root.querySelector('a[href*="smartapply.indeed.com"], a[href*="indeedapply"], #indeedApplyButton, [data-testid="viewjob-indeed-apply"]');
         return { type: 'indeed_apply', element: null, url: resolveUrl(el?.getAttribute?.('href')) || jobUrl };
@@ -1706,10 +1716,24 @@
         return { type: 'company_site', element: null, url: resolveUrl(companyLink.getAttribute('href')) };
       }
       const buttons = typeof root.querySelectorAll === 'function' ? Array.from(root.querySelectorAll('a, button')) : [];
-      if (buttons.some(b => /apply on (?:company|employer) (?:site|website)|continue to application/i.test(b.textContent || ''))) {
-        return { type: 'company_site', element: null, url: '' };
+      const companyBtn = buttons.find(b => {
+        const txt = (b.textContent || '').trim();
+        const aria = (b.getAttribute?.('aria-label') || '').trim();
+        const rawHref = b.getAttribute?.('href') || b.closest?.('a')?.getAttribute?.('href') || '';
+        const isNewTabExternal = /opens in (?:a )?new tab/i.test(aria) && !/smartapply|indeedapply/i.test(rawHref);
+        return /apply on (?:company|employer) (?:site|website)|continue to application/i.test(`${txt} ${aria}`) ||
+               isExtRedirectHref(rawHref) || isNewTabExternal;
+      });
+      if (companyBtn) {
+        const rawHref = companyBtn.getAttribute?.('href') || companyBtn.closest?.('a')?.getAttribute?.('href') || companyBtn.querySelector?.('a')?.getAttribute?.('href') || '';
+        return { type: 'company_site', element: null, url: resolveUrl(rawHref) };
       }
-      if (buttons.some(b => /apply with indeed|easily apply|^apply now$/i.test((b.textContent || '').trim()))) {
+      if (buttons.some(b => {
+        const rawHref = b.getAttribute?.('href') || b.closest?.('a')?.getAttribute?.('href') || '';
+        const aria = (b.getAttribute?.('aria-label') || '').trim();
+        if (isExtRedirectHref(rawHref) || (/opens in (?:a )?new tab/i.test(aria) && !/smartapply|indeedapply/i.test(rawHref))) return false;
+        return /apply with indeed|easily apply|^apply now$/i.test((b.textContent || '').trim());
+      })) {
         return { type: 'indeed_apply', element: null, url: jobUrl };
       }
       return { type: 'unknown', element: null, url: '' };
@@ -1824,7 +1848,50 @@
         return 'skipped_external';
       }
 
+      const parseHttpUrl = (u) => {
+        const trimmed = String(u || '').trim();
+        if (!trimmed) return null;
+        try {
+          const parsed = new URL(trimmed);
+          return (parsed.protocol === 'http:' || parsed.protocol === 'https:') ? { trimmed, parsed } : null;
+        } catch (_) {
+          return null;
+        }
+      };
+      const isIndeedApplyOrAuthUrl = (u) => {
+        const parsedInfo = parseHttpUrl(u);
+        if (!parsedInfo) return true;
+        const host = parsedInfo.parsed.hostname.toLowerCase();
+        const path = parsedInfo.parsed.pathname.toLowerCase();
+        if (/(?:^|\.)(?:smartapply\.indeed\.com|indeedapply\.com|ia\.indeed\.com|secure\.indeed\.com)$/i.test(host)) return true;
+        if (/(?:^|\.)(?:indeed\.com|indeed\.co\.[a-z]{2})$/i.test(host)) {
+          return /^\/(?:beta\/indeedapply|post-apply|apply)(?:\/|$)/i.test(path);
+        }
+        return false;
+      };
+      const isRedirectOrApplyUrl = (u) => {
+        const parsedInfo = parseHttpUrl(u);
+        if (!parsedInfo) return true;
+        if (isIndeedApplyOrAuthUrl(parsedInfo.trimmed)) return true;
+        const host = parsedInfo.parsed.hostname.toLowerCase();
+        const path = parsedInfo.parsed.pathname.toLowerCase();
+        if (/(?:^|\.)(?:indeed\.com|indeed\.co\.[a-z]{2})$/i.test(host)) {
+          return /^\/(?:rc\/clk|m\/clk|clk|pagead\/a?clk|applystart|leaving|redirect)(?:\/|$)/i.test(path);
+        }
+        return false;
+      };
+      const pickSafeExternalUrl = (...candidates) => {
+        for (const cand of candidates) {
+          const parsedInfo = parseHttpUrl(cand);
+          if (parsedInfo && !isRedirectOrApplyUrl(parsedInfo.trimmed)) return parsedInfo.trimmed;
+        }
+        return jobUrl;
+      };
+
       if (settings?.verifyExternalJobs === false) {
+        const unverifiedHref = (parseHttpUrl(applyInfo.url) && !isIndeedApplyOrAuthUrl(applyInfo.url))
+          ? String(applyInfo.url).trim()
+          : jobUrl;
         log(`📋 Criteria matched! Saving company site job (external JD verification disabled): "${jobTitle}" at "${company}".`, 'info');
         await recordSave({
           jk,
@@ -1832,7 +1899,7 @@
           company,
           location,
           salary: salaryText,
-          url: applyInfo.url || jobUrl,
+          url: unverifiedHref,
           indeedUrl: jobUrl,
           externalVerified: false,
           reason: 'Criteria Matched (Company Site)'
@@ -1842,14 +1909,6 @@
       }
 
       log(`🌐 Opening external site to verify JD for "${jobTitle}" at "${company}"...`, 'info');
-      const isRedirectOrApplyUrl = (u) => /(?:indeed\.com|indeed\.co\.[a-z]{2})\/(?:rc\/clk|m\/clk|clk|pagead\/a?clk|applystart|leaving|redirect|beta\/indeedapply|post-apply|apply(?:\/|\?|$))/i.test(u) || /smartapply\.indeed\.com|indeedapply\.com|ia\.indeed\.com|secure\.indeed\.com/i.test(u);
-      const pickSafeExternalUrl = (...candidates) => {
-        for (const cand of candidates) {
-          if (cand && /^https?:\/\//i.test(cand) && !isRedirectOrApplyUrl(cand)) return cand;
-        }
-        return jobUrl;
-      };
-
       const extRes = await verifyExternalJobFlow(
         { jk, title: jobTitle, company, location, salary: salaryText, url: jobUrl },
         applyInfo
@@ -1861,10 +1920,15 @@
       }
 
       if (extRes?.status === 'verified' && extRes.externalJob) {
-        // Re-read live settings in case the user updated rules while external site was loading
+        // Re-read live settings and running state in case user stopped or edited rules while external site was loading
         let activeSettings = settings;
         try {
           const refreshed = await chrome.storage.local.get(['autoApplySession']);
+          if (refreshed?.autoApplySession && !refreshed.autoApplySession.isRunning) {
+            isHalted = true;
+            card.style.border = originalBorder;
+            return 'halted';
+          }
           if (refreshed?.autoApplySession?.settings) {
             activeSettings = Object.assign({}, settings, refreshed.autoApplySession.settings);
           }
@@ -1925,6 +1989,11 @@
       let activeSettingsFail = settings;
       try {
         const refreshed = await chrome.storage.local.get(['autoApplySession']);
+        if (refreshed?.autoApplySession && !refreshed.autoApplySession.isRunning) {
+          isHalted = true;
+          card.style.border = originalBorder;
+          return 'halted';
+        }
         if (refreshed?.autoApplySession?.settings) {
           activeSettingsFail = Object.assign({}, settings, refreshed.autoApplySession.settings);
         }
@@ -2037,6 +2106,7 @@
       return;
     }
 
+    const myRunId = ++activeRunId;
     isRunning = true;
     isHalted = false;
 
@@ -2054,8 +2124,12 @@
 
       log(`Starting Auto-Applier crawler loop for "${targetQuery}" (Target: ${maxJobs} jobs)...`, 'info');
 
-      while (!isHalted) {
+      while (!isHalted && myRunId === activeRunId) {
         const currentData = await chrome.storage.local.get(['autoApplySession', 'userProfile']);
+        if (currentData.autoApplySession && !currentData.autoApplySession.isRunning) {
+          isHalted = true;
+          break;
+        }
         session = currentData.autoApplySession || session;
         profile = currentData.userProfile || profile;
         settings = session.settings || profile.autoApplierSettings || settings;
@@ -2110,7 +2184,7 @@
         let processedAnyOnPage = false;
 
         for (const card of cards) {
-          if (isHalted) break;
+          if (isHalted || myRunId !== activeRunId) break;
 
           const freshData = await chrome.storage.local.get(['autoApplySession', 'userProfile']);
           if (!freshData.autoApplySession?.isRunning) {
@@ -2127,7 +2201,7 @@
 
           const freshStats = session.stats || {};
           const freshTotal = (freshStats.applied || 0) + (freshStats.saved || 0);
-          if (freshTotal >= maxJobs) {
+          if (freshTotal >= maxJobs || (freshStats.scanned || 0) >= maxScanCeiling) {
             break;
           }
 
@@ -2148,7 +2222,7 @@
           }
         }
 
-        if (isHalted) break;
+        if (isHalted || myRunId !== activeRunId) break;
 
         const postCardData = await chrome.storage.local.get(['autoApplySession']);
         if (postCardData.autoApplySession && !postCardData.autoApplySession.isRunning) {
@@ -2188,13 +2262,14 @@
     } catch (err) {
       log(`Error in crawl loop: ${err.message}`, 'error');
     } finally {
-      isRunning = false;
+      if (myRunId === activeRunId) isRunning = false;
       log('Auto-Applier crawler stopped.', 'info');
     }
   }
 
   chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     if (request.action === 'HALT_SESSION') {
+      activeRunId++;
       isHalted = true;
       isRunning = false;
       removeFloatingPill();

@@ -696,10 +696,10 @@ document.addEventListener('DOMContentLoaded', async () => {
           return `
             <div class="logs-session-item">
               <div class="logs-session-title">
-                <span>Session #${todaySessions.length - idx} &bull; ${s.query || 'Auto-Apply'}</span>
-                <span class="logs-session-time">${timeStr}${durMins ? ` (${durMins}m)` : ''}</span>
+                <span>Session #${todaySessions.length - idx} &bull; ${escapeHtml(s.query || 'Auto-Apply')}</span>
+                <span class="logs-session-time">${escapeHtml(timeStr)}${durMins ? ` (${durMins}m)` : ''}</span>
               </div>
-              <div style="font-size: 10.5px; color: var(--text-secondary);">${s.location || 'India'} &bull; Status: <strong>${s.status || 'completed'}</strong></div>
+              <div style="font-size: 10.5px; color: var(--text-secondary);">${escapeHtml(s.location || 'India')} &bull; Status: <strong>${escapeHtml(s.status || 'completed')}</strong></div>
               <div class="logs-session-tags">
                 <span class="tag-badge tag-scanned">Scanned: ${s.stats?.scanned || 0}</span>
                 <span class="tag-badge tag-applied">Applied: ${s.stats?.applied || 0}</span>

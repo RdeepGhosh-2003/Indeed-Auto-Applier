@@ -572,9 +572,11 @@ async function handleStartAutoApply(customSettings) {
   let orphanedExtSourceTabId = null;
   await enqueueStorageOp(async () => {
     const prev = await chrome.storage.local.get(['pendingExternalCheck']);
-    if (prev.pendingExternalCheck?.tabId && prev.pendingExternalCheck.tabId !== targetTab.id) {
-      orphanedExtTabId = prev.pendingExternalCheck.tabId;
-      orphanedExtSourceTabId = prev.pendingExternalCheck.sourceTabId || null;
+    const prevTabId = prev.pendingExternalCheck?.tabId || null;
+    const prevSourceTabId = prev.pendingExternalCheck?.sourceTabId || null;
+    if (prevTabId && prevTabId !== targetTab.id && prevTabId !== prevSourceTabId) {
+      orphanedExtTabId = prevTabId;
+      orphanedExtSourceTabId = prevSourceTabId;
     }
     await chrome.storage.local.set({
       autoApplySession: session,
@@ -605,11 +607,13 @@ async function handleStartAutoApply(customSettings) {
 async function handleStopAutoApply() {
   let extTabToClose = null;
   let extSourceTabId = null;
+  let sessionTabId = null;
 
   await enqueueStorageOp(async () => {
     const data = await chrome.storage.local.get(['autoApplySession', 'sessionHistory', 'pendingExternalCheck']);
     const session = data.autoApplySession || {};
     session.isRunning = false;
+    sessionTabId = session.tabId || null;
     if (data.pendingExternalCheck) {
       extTabToClose = data.pendingExternalCheck.tabId || null;
       extSourceTabId = data.pendingExternalCheck.sourceTabId || null;
@@ -636,7 +640,7 @@ async function handleStopAutoApply() {
     }
   });
 
-  if (extTabToClose && extTabToClose !== extSourceTabId) {
+  if (extTabToClose && extTabToClose !== extSourceTabId && extTabToClose !== sessionTabId) {
     await closeExternalCheckTab(extTabToClose, extSourceTabId);
   }
 
@@ -1307,10 +1311,7 @@ function extractExternalJobPage() {
 
   const isVisibleEl = (el) => {
     if (!el) return false;
-    if (el.hidden) return false;
-    if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') return false;
-    if (el.offsetWidth > 0 || el.offsetHeight > 0) return true;
-    // Walk ancestors so elements inside display:none / hidden modals are never treated as visible
+    // Walk el and its ancestors so elements with visibility:hidden or inside display:none/aria-hidden containers are never treated as visible
     let cur = el;
     let depth = 0;
     while (cur && depth < 30) {
@@ -1641,6 +1642,14 @@ function mergeExternalFrameResults(frameResults, tabUrl) {
 async function closeExternalCheckTab(tabId, sourceTabId) {
   if (!tabId) return;
   try {
+    // Only refocus sourceTabId and remove tabId if the verification tab actually still exists
+    if (chrome.tabs.get) {
+      try {
+        await chrome.tabs.get(tabId);
+      } catch (_) {
+        return;
+      }
+    }
     if (sourceTabId && sourceTabId !== tabId) {
       await chrome.tabs.update(sourceTabId, { active: true }).catch(() => {});
     }
@@ -1882,12 +1891,21 @@ async function handleStartExternalJobCheck(job, targetUrl, sender) {
 
   const hasTargetUrl = Boolean(targetUrl && /^https?:\/\//i.test(targetUrl));
 
-  // Clean up any stale previous external check tab first
+  // Clean up any stale previous external check tab first, and abort before opening a tab if session already stopped
   let prevTabToClose = null;
+  let sessionStopped = false;
   await enqueueStorageOp(async () => {
-    const prevData = await chrome.storage.local.get(['pendingExternalCheck']);
-    if (prevData.pendingExternalCheck?.tabId && prevData.pendingExternalCheck.tabId !== sourceTabId) {
-      prevTabToClose = prevData.pendingExternalCheck.tabId;
+    const prevData = await chrome.storage.local.get(['pendingExternalCheck', 'autoApplySession']);
+    const prevTabId = prevData.pendingExternalCheck?.tabId || null;
+    const prevSourceTabId = prevData.pendingExternalCheck?.sourceTabId || null;
+    const sessionTabId = prevData.autoApplySession?.tabId || null;
+    if (prevTabId && prevTabId !== sourceTabId && prevTabId !== prevSourceTabId && prevTabId !== sessionTabId) {
+      prevTabToClose = prevTabId;
+    }
+    if (prevData.autoApplySession && !prevData.autoApplySession.isRunning) {
+      sessionStopped = true;
+      await chrome.storage.local.set({ pendingExternalCheck: null });
+      return;
     }
     const pendingExternalCheck = {
       id: checkId,
@@ -1910,6 +1928,9 @@ async function handleStartExternalJobCheck(job, targetUrl, sender) {
 
   if (prevTabToClose) {
     await closeExternalCheckTab(prevTabToClose, sourceTabId);
+  }
+  if (sessionStopped) {
+    return { success: false, checkId: null, cancelled: true };
   }
 
   if (hasTargetUrl) {
