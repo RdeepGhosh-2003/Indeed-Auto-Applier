@@ -38,6 +38,19 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   const DEFAULT_BLACKLIST_KEYWORDS = 'intern, unpaid, bpo, telecaller, faculty, teaching, night shift';
 
+  function escapeHtml(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function isSafeHttpUrl(url) {
+    return /^https?:\/\//i.test(String(url || '').trim());
+  }
+
   function syncExternalControlsState() {
     const easyOnly = Boolean(ruleEasyApplyOnly?.checked);
     const verifyEnabled = Boolean(ruleVerifyExternal?.checked);
@@ -287,7 +300,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       card.className = 'saved-job-card';
 
       const dateStr = job.savedAt ? new Date(job.savedAt).toLocaleDateString() : 'Recent';
-      const salaryTag = job.salary ? `<span style="font-size: 11px; color: var(--accent-success);">${job.salary}</span>` : '';
+      const salaryTag = job.salary ? `<span style="font-size: 11px; color: var(--accent-success);">${escapeHtml(job.salary)}</span>` : '';
+      const safeUrl = isSafeHttpUrl(job.url) ? job.url : '';
 
       const reasonStyle = (job.reason && job.reason.includes('⚠️'))
         ? 'background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.3);'
@@ -298,22 +312,22 @@ document.addEventListener('DOMContentLoaded', async () => {
       card.innerHTML = `
         <div class="job-card-header">
           <div>
-            <div class="job-card-title">${job.title || 'Untitled Role'}</div>
-            <div class="job-card-meta">${job.company || 'Unknown Company'} • ${job.location || 'India'}</div>
+            <div class="job-card-title">${escapeHtml(job.title || 'Untitled Role')}</div>
+            <div class="job-card-meta">${escapeHtml(job.company || 'Unknown Company')} • ${escapeHtml(job.location || 'India')}</div>
           </div>
-          <span class="job-card-reason" style="${reasonStyle}">${job.reason || 'Saved'}</span>
+          <span class="job-card-reason" style="${reasonStyle}">${escapeHtml(job.reason || 'Saved')}</span>
         </div>
         ${salaryTag ? `<div>${salaryTag}</div>` : ''}
-        <div style="font-size: 10px; color: var(--text-secondary);">Saved on: ${dateStr}</div>
+        <div style="font-size: 10px; color: var(--text-secondary);">Saved on: ${escapeHtml(dateStr)}</div>
         <div class="job-card-actions">
-          <button class="btn btn-secondary btn-open-job" data-url="${job.url}">🔗 Open Job</button>
+          <button class="btn btn-secondary btn-open-job" data-url="${escapeHtml(safeUrl)}" ${safeUrl ? '' : 'disabled'}>🔗 Open Job</button>
           <button class="btn btn-danger btn-delete-job" data-index="${index}">🗑 Remove</button>
         </div>
       `;
 
       card.querySelector('.btn-open-job').addEventListener('click', (e) => {
         const url = e.currentTarget.dataset.url;
-        if (url) chrome.tabs.create({ url });
+        if (isSafeHttpUrl(url)) chrome.tabs.create({ url });
       });
 
       card.querySelector('.btn-delete-job').addEventListener('click', async () => {
@@ -350,27 +364,28 @@ document.addEventListener('DOMContentLoaded', async () => {
       card.className = 'saved-job-card';
 
       const dateStr = job.appliedAt ? new Date(job.appliedAt).toLocaleDateString() : 'Recent';
-      const salaryTag = job.salary ? `<span style="font-size: 11px; color: var(--accent-success);">${job.salary}</span>` : '';
+      const salaryTag = job.salary ? `<span style="font-size: 11px; color: var(--accent-success);">${escapeHtml(job.salary)}</span>` : '';
+      const safeUrl = isSafeHttpUrl(job.url) ? job.url : '';
 
       card.innerHTML = `
         <div class="job-card-header">
           <div>
-            <div class="job-card-title">${job.title || 'Untitled Role'}</div>
-            <div class="job-card-meta">${job.company || 'Unknown Company'} • ${job.location || 'India'}</div>
+            <div class="job-card-title">${escapeHtml(job.title || 'Untitled Role')}</div>
+            <div class="job-card-meta">${escapeHtml(job.company || 'Unknown Company')} • ${escapeHtml(job.location || 'India')}</div>
           </div>
           <span class="job-card-reason" style="background: rgba(16, 185, 129, 0.15); color: #10b981; border: 1px solid rgba(16, 185, 129, 0.3);">✅ Applied</span>
         </div>
         ${salaryTag ? `<div>${salaryTag}</div>` : ''}
-        <div style="font-size: 10px; color: var(--text-secondary);">Applied on: ${dateStr}</div>
+        <div style="font-size: 10px; color: var(--text-secondary);">Applied on: ${escapeHtml(dateStr)}</div>
         <div class="job-card-actions">
-          <button class="btn btn-secondary btn-open-job" data-url="${job.url}">🔗 Open Job</button>
+          <button class="btn btn-secondary btn-open-job" data-url="${escapeHtml(safeUrl)}" ${safeUrl ? '' : 'disabled'}>🔗 Open Job</button>
           <button class="btn btn-danger btn-delete-job" data-index="${index}">🗑 Remove</button>
         </div>
       `;
 
       card.querySelector('.btn-open-job').addEventListener('click', (e) => {
         const url = e.currentTarget.dataset.url;
-        if (url) chrome.tabs.create({ url });
+        if (isSafeHttpUrl(url)) chrome.tabs.create({ url });
       });
 
       card.querySelector('.btn-delete-job').addEventListener('click', async () => {
@@ -469,7 +484,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       card.className = 'qa-card';
 
       const keywords = (item.keywords || '').split(',').map(k => k.trim()).filter(Boolean);
-      const tagsHtml = keywords.map(kw => `<span class="qa-keyword-tag">${kw}</span>`).join('');
+      const tagsHtml = keywords.map(kw => `<span class="qa-keyword-tag">${escapeHtml(kw)}</span>`).join('');
 
       card.innerHTML = `
         <div class="qa-card-header">
@@ -481,7 +496,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         </div>
         <div class="qa-card-body">
           <span style="font-size: 10.5px; color: var(--text-secondary);">Answer:</span>
-          <span class="qa-answer-badge">${item.answer || ''}</span>
+          <span class="qa-answer-badge">${escapeHtml(item.answer || '')}</span>
         </div>
       `;
 
@@ -1120,7 +1135,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     };
 
     await chrome.storage.local.set({ autoApplierSettings: updated });
-    chrome.runtime.sendMessage({ action: 'UPDATE_SESSION_SETTINGS', settings: updated }).catch(() => {});
+    try {
+      Promise.resolve(chrome.runtime.sendMessage({ action: 'UPDATE_SESSION_SETTINGS', settings: updated })).catch(() => {});
+    } catch (_) {}
     btnSaveRules.textContent = '✅ Saved!';
     setTimeout(() => { btnSaveRules.textContent = 'Save Rules & Filters'; }, 1500);
   });

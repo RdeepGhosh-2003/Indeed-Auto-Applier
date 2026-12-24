@@ -167,9 +167,9 @@
     if (!salaryStr) return null;
     const lower = normalizeJobText(salaryStr).toLowerCase().replace(/,/g, '');
 
-    if (lower.includes('₹') || lower.includes('inr') || /\brs\.?\b/.test(lower) || /\blpa\b/.test(lower) || /\blakhs?\b/.test(lower) || /\blacs?\b/.test(lower)) {
+    if (lower.includes('₹') || lower.includes('inr') || /\brs\.?\b/.test(lower) || /\bl\.?p\.?a\.?\b/.test(lower) || /\blakhs?\b/.test(lower) || /\blacs?\b/.test(lower)) {
       const lpaVals = [];
-      const lpaRe = /(\d+(?:\.\d+)?)\s*(?:(?:-|to|~)\s*(\d+(?:\.\d+)?))?\s*(?:lpa|lakhs?(?:\s*p\.?a\.?|\s*per\s*(?:annum|year))?|lacs?(?:\s*p\.?a\.?|\s*per\s*(?:annum|year))?)\b/gi;
+      const lpaRe = /(\d+(?:\.\d+)?)\s*(?:(?:-|to|~)\s*(\d+(?:\.\d+)?))?\s*(?:l\.?p\.?a\.?|lakhs?(?:\s*p\.?a\.?|\s*per\s*(?:annum|year))?|lacs?(?:\s*p\.?a\.?|\s*per\s*(?:annum|year))?)\b/gi;
       let lm;
       while ((lm = lpaRe.exec(lower)) !== null) {
         const a = parseFloat(lm[1]);
@@ -183,17 +183,22 @@
         return { minMonthly: Math.min(...lpaVals), maxMonthly: Math.max(...lpaVals) };
       }
 
+      const isExplicitYearly = /\b(?:year|yearly|yr|l\.?p\.?a\.?|annum|p\.?a\.?)\b/.test(lower);
+      const isExplicitMonthly = /\b(?:month|monthly|pm|mo)\b/.test(lower) || lower.includes('per month') || /\/\s*mo\b/.test(lower);
+      const isExplicitDaily = /\b(?:day|daily|per day)\b/.test(lower);
+      const isExplicitHourly = /\b(?:hour|hourly|hr|per hour)\b/.test(lower);
+
       const toMonthly = (val) => {
-        if (lower.includes('year') || lower.includes('lpa') || lower.includes('annum') || val > 80000) {
+        if (isExplicitYearly) {
           return Math.round(val / 12);
         }
-        if (lower.includes('month') || /\bpm\b/.test(lower) || lower.includes('per month') || /\/\s*mo\b/.test(lower)) {
+        if (isExplicitMonthly) {
           return val;
         }
-        if (lower.includes('day')) {
+        if (isExplicitDaily) {
           return val * 22;
         }
-        if (lower.includes('hour')) {
+        if (isExplicitHourly) {
           return val * 176;
         }
         if (val >= 10000 && val <= 80000) {
@@ -219,7 +224,8 @@
       const nums = lower.match(/\d+/g);
       if (!nums || nums.length === 0) return null;
 
-      const parsedVals = nums.map(n => parseInt(n, 10)).filter(n => !isNaN(n) && n > 100);
+      const minTokenVal = isExplicitHourly ? 10 : 100;
+      const parsedVals = nums.map(n => parseInt(n, 10)).filter(n => !isNaN(n) && n >= minTokenVal);
       if (parsedVals.length === 0) return null;
 
       const monthlyVals = parsedVals.map(toMonthly);
@@ -251,10 +257,12 @@
       corePattern = 'facult(?:y|ies)';
     } else if (/^cold[\s-]+call(?:er|ers|ing|s)?$/.test(token)) {
       corePattern = 'cold[\\s-]+call(?:er|ers|ing|s)?';
-    } else if (/^night[\s-]+shifts?$/.test(token)) {
-      corePattern = 'night[\\s-]+shifts?';
+    } else if (/^night[\s-]*shifts?$/.test(token)) {
+      corePattern = 'night[\\s-]*shifts?';
     } else if (/^(?:rotational|rotating)[\s-]+shifts?$/.test(token)) {
       corePattern = '(?:rotational|rotating)[\\s-]+shifts?';
+    } else if (/^call[\s-]*cent(?:er|re)s?$/.test(token)) {
+      corePattern = 'call[\\s-]*cent(?:er|re)s?';
     } else if (token === 'bpo' || token === 'bpos') {
       corePattern = 'bpos?';
     } else {
@@ -287,18 +295,21 @@
 
     // Guard against "not only / not just / not merely" which is affirmative
     const isNotOnly = /\bnot\s+(?:only|just|merely)\s+(?:(?:a|an|the)\s+)?$/i.test(before);
+    const effectiveBefore = token.startsWith('.')
+      ? before.replace(/(?:asp|vb|ado)$/i, '')
+      : before;
     if (!isNotOnly) {
-      // Explicit prefix negation ("non-bpo", "non bpo", "no night shift", "not an internship", "without telecalling")
-      if (/(?:^|[\s,(/])non[\s-]+$/i.test(before)) return true;
-      if (/\b(?:no|not|without|never|zero|excluding|excludes?|free\s+(?:of|from))\s+(?:(?:a|an|any|mandatory|compulsory|strict|fixed|regular|rotational|rotating|late|overnight|prior|previous|past)\s+)*$/i.test(before)) {
+      // Explicit prefix negation ("non-bpo", "non bpo", "no night shift", "not an internship", "without telecalling", "exempt from night shifts")
+      if (/(?:^|[\s,(/])non[\s-]+$/i.test(effectiveBefore)) return true;
+      if (/\b(?:no|not|without|never|zero|excluding|excludes?|exempt\s+from|free\s+(?:of|from))\s+(?:(?:a|an|any|involvement\s+in|involving|hiring|recruiting|seeking|accepting|mandatory|compulsory|strict|fixed|regular|rotational|rotating|late|overnight|outbound|inbound|cold|direct|manual|daily|weekend|evening|prior|previous|past)\s+)*$/i.test(effectiveBefore)) {
         return true;
       }
-      // Tight negated coordination ("no night shift or weekend", "no bpo/telecalling")
-      if (/\b(?:no|without|never)\s+(?:any\s+)?[a-z-]+(?:\s+(?:shift|shifts|work|role|roles|calling|sales))?\s*(?:\/|,|\bor\b|\bnor\b)\s*$/i.test(before)) {
+      // Tight negated coordination ("no night shift or weekend", "not a BPO or telecalling", "non-bpo/telecalling")
+      if (/\b(?:no|not|non|without|never)[\s-]+(?:(?:a|an|any)\s+)?[a-z-]+(?:\s+(?:shift|shifts|work|role|roles|calling|sales))?\s*(?:\/|,|\bor\b|\bnor\b)\s*(?:[a-z-]+\s*\/\s*)?$/i.test(effectiveBefore)) {
         return true;
       }
-      // Suffix negation ("night shift: no", "night shift not required", "night shift: N/A")
-      if (/^\s*(?:[:\-]\s*(?:no|none|n\/a|not\s+applicable|not\s+required|false)\b|(?:is|are|will\s+be)?\s*not\s+(?:required|needed|mandatory|applicable|available|offered|involved|expected|allowed|permitted|eligible)\b)/i.test(after)) {
+      // Suffix negation ("night shift: no", "night shift not required", "night shift isn't required", "night shift: N/A")
+      if (/^\s*(?:[:\-]\s*(?:no|none|n\/a|not\s+applicable|not\s+required|false)\b|(?:is|are|will\s+be)?\s*(?:not|isn'?t|aren'?t|won'?t\s+be)\s+(?:required|needed|mandatory|applicable|available|offered|involved|expected|allowed|permitted|eligible)\b)/i.test(after)) {
         return true;
       }
     }
@@ -314,7 +325,7 @@
         }
       }
       if (token === 'unpaid') {
-        if (/^\s*(?:leave|leaves|time\s+off|vacation|holidays?|pto|medical\s+leave|sick\s+leave|parental\s+leave|maternity\s+leave|paternity\s+leave|absence|breaks?)\b/i.test(after)) {
+        if (/^\s*(?:(?:personal|annual|casual|earned|emergency|family|special|medical|sick|parental|maternity|paternity)\s+)*(?:leave|leaves|time\s+off|vacation|holidays?|pto|sabbatical|absence|breaks?)\b/i.test(after)) {
           return true;
         }
       }
@@ -368,17 +379,31 @@
     return null;
   }
 
-  function hasNonNegatedRemoteMention(text) {
+  function hasNonNegatedRemoteMention(text, isLocationField = false) {
     if (!text) return false;
     const norm = normalizeJobText(text).toLowerCase();
     const re = /\b(?:remote|work[\s-]+from[\s-]+home|wfh)\b/gi;
     let m;
     while ((m = re.exec(norm)) !== null) {
-      const { clauseStart, clauseEnd } = getClauseBounds(norm, m.index, m.index + m[0].length);
-      const before = norm.slice(Math.max(clauseStart, m.index - 35), m.index);
-      const after = norm.slice(m.index + m[0].length, Math.min(clauseEnd, m.index + m[0].length + 30));
+      const matched = m[0];
+      const { clauseStart, clauseEnd } = getClauseBounds(norm, m.index, m.index + matched.length);
+      const before = norm.slice(Math.max(clauseStart, m.index - 40), m.index);
+      const after = norm.slice(m.index + matched.length, Math.min(clauseEnd, m.index + matched.length + 45));
       if (/\b(?:no|not|non|never|without)[\s-]+(?:a[\s-]+|an[\s-]+|any[\s-]+)?$/i.test(before)) continue;
-      if (/^\s*(?:is|are)?\s*not\s+(?:available|allowed|offered|permitted|possible|applicable)\b/i.test(after)) continue;
+      if (/^\s*[:\-]\s*(?:no|none|false|n\/a|not\s+(?:available|allowed|applicable))\b/i.test(after)) continue;
+      if (/^\s*(?:is|are|will\s+be|has\s+been)?\s*(?:not|no\s+longer|isn'?t|aren'?t)\s+(?:available|allowed|offered|permitted|possible|applicable|considered|eligible|supported)\b/i.test(after)) continue;
+      if (/^\s*(?:applicants?|candidates?)\s+(?:will\s+|are\s+)?not\s+(?:be\s+)?(?:considered|eligible|accepted)\b/i.test(after)) continue;
+      if (/^\s*(?:option\s+)?(?:unavailable|discontinued|disabled)\b/i.test(after)) continue;
+
+      if (!isLocationField && /^remote$/i.test(matched)) {
+        // Ignore incidental technical/organizational mentions of "remote" in prose descriptions
+        if (/^\s*(?:teams?|colleagues?|coworkers?|co-workers?|peers?|stakeholders?|members?|staff|workers?|workforce|employees?|users?|customers?|clients?|vendors?|partners?|managers?|leadership|desktop|access|support|troubleshooting|monitoring|servers?|systems?|devices?|machines?|databases?|infrastructure|networks?|connectivity|sites?|offices?|locations?|branches?|sensing|control|diagnostics?|administration|management|deployments?|backups?|sessions?|logging|storage|repositories?|repos?|apis?|calls?|interviews?|assessments?|onboarding|training|meetings?|learning|applicants?|candidates?)\b/i.test(after)) {
+          continue;
+        }
+        if (/\b(?:with|for|across|managing|supporting|coordinating|collaborat(?:e|ing)\s+with|leading|working\s+with|assist(?:ing)?|troubleshoot(?:ing)?|monitor(?:ing)?|connect(?:ing)?\s+to)\s+(?:our\s+|the\s+|a\s+|global\s+|distributed\s+|international\s+)?$/i.test(before)) {
+          continue;
+        }
+      }
       return true;
     }
     return false;
@@ -388,16 +413,18 @@
     const locLower = normalizeJobText(location || '').toLowerCase();
     const rawTarget = normalizeJobText(targetLocation || '').toLowerCase().trim();
     const targetTokens = rawTarget.split(/[,|]/).map(t => t.trim()).filter(t => t.length > 2);
-    const isRemote = hasNonNegatedRemoteMention(locLower) || hasNonNegatedRemoteMention(fullText || '');
+    const foreignOnlyRe = /\b(?:united\s+states|u\.?s\.?a\.?|united\s+kingdom|u\.?k\.?|canada|australia|germany|singapore|dubai|uae|united\s+arab\s+emirates|ireland|netherlands|france|poland|philippines)\b/i;
 
+    const isIndiaTarget = targetTokens.includes('india') || rawTarget === 'india' || rawTarget === 'all india';
+    if (isIndiaTarget && foreignOnlyRe.test(locLower) && !/\bindia\b/i.test(locLower)) {
+      return false;
+    }
+
+    const isRemote = hasNonNegatedRemoteMention(locLower, true) || hasNonNegatedRemoteMention(fullText || '', false);
     if (isRemote) return true;
     if (targetTokens.length === 0) return true;
 
-    if (targetTokens.includes('india') || rawTarget === 'india' || rawTarget === 'all india') {
-      const foreignOnlyRe = /\b(?:united\s+states|u\.?s\.?a\.?|united\s+kingdom|u\.?k\.?|canada|australia|germany|singapore|dubai|uae|united\s+arab\s+emirates|ireland|netherlands|france|poland|philippines)\b/i;
-      if (foreignOnlyRe.test(locLower) && !/\bindia\b/i.test(locLower)) {
-        return false;
-      }
+    if (isIndiaTarget) {
       return true;
     }
 
@@ -487,7 +514,8 @@
     const minSalaryFloor = (settings?.minMonthlySalary !== undefined && settings?.minMonthlySalary !== null && settings?.minMonthlySalary !== '' && Number.isFinite(rawSalaryFloor))
       ? rawSalaryFloor
       : 25000;
-    const sal = parseMonthlySalary(isExternalPhase && externalSalary ? externalSalary : salaryText);
+    const extSal = (isExternalPhase && externalSalary) ? parseMonthlySalary(externalSalary) : null;
+    const sal = extSal || parseMonthlySalary(salaryText);
     if (sal && sal.maxMonthly < minSalaryFloor) {
       return {
         passed: false,
@@ -656,7 +684,7 @@
     let cStart = lineStart;
     for (let i = start - 1; i >= lineStart; i--) {
       const ch = text[i];
-      if (ch === ';' || ch === '|' || ch === '•' || ch === '·' || ch === ',') {
+      if (ch === ';' || ch === '|' || ch === '•' || ch === '·' || ch === ',' || ch === '?' || ch === '!') {
         cStart = i + 1;
         break;
       }
@@ -671,7 +699,7 @@
     let cEnd = lineEnd;
     for (let i = end; i < lineEnd; i++) {
       const ch = text[i];
-      if (ch === ';' || ch === '|' || ch === '•' || ch === '·' || ch === ',') {
+      if (ch === ';' || ch === '|' || ch === '•' || ch === '·' || ch === ',' || ch === '?' || ch === '!') {
         cEnd = i;
         break;
       }
@@ -1141,54 +1169,69 @@
   function inspectApplyButton(detailsPane) {
     const scope = detailsPane || document;
     const isVisible = (el) => Boolean(el && (el.offsetWidth > 0 || el.offsetHeight > 0));
+    const resolveAbsUrl = (raw) => {
+      if (!raw) return '';
+      try { return new URL(raw, window.location.origin).href; } catch (_) { return raw; }
+    };
+    const isExternalRedirectHref = (raw) => {
+      if (!raw) return false;
+      return /(?:indeed\.com|indeed\.co\.[a-z]{2})\/(?:rc\/clk|m\/clk|clk|pagead\/a?clk|applystart|leaving|redirect)(?:\/|\?|$)/i.test(String(raw)) ||
+             /^\/(?:rc\/clk|m\/clk|clk|pagead\/a?clk|applystart|leaving|redirect)(?:\/|\?|$)/i.test(String(raw));
+    };
 
     const allClickables = Array.from(scope.querySelectorAll('button, a, div[role="button"], input[type="button"], input[type="submit"]'))
       .filter(isVisible);
 
-    // 1. Check for "Apply with Indeed" / "Easily apply" / "Apply now" FIRST
+    // 1. Check explicit "Apply with Indeed" / Indeed Apply selectors FIRST
     const indeedSelector = Array.from(scope.querySelectorAll(
-      '#indeedApplyButton, button[id="indeedApplyButton"], [data-testid="viewjob-indeed-apply"], [data-testid*="indeed-apply" i], [data-testid*="indeedApply" i], [data-indeed-apply="true"], a[href*="smartapply.indeed.com"], a[href*="indeedapply"], button[aria-label*="Apply with Indeed" i], button[aria-label*="Easily apply" i], button[aria-label*="Apply now" i], a[aria-label*="Apply with Indeed" i]'
+      '#indeedApplyButton, button[id="indeedApplyButton"], [data-testid="viewjob-indeed-apply"], [data-testid*="indeed-apply" i], [data-testid*="indeedApply" i], [data-indeed-apply="true"], a[href*="smartapply.indeed.com"], a[href*="indeedapply"], button[aria-label*="Apply with Indeed" i], button[aria-label*="Easily apply" i], a[aria-label*="Apply with Indeed" i]'
     )).find(isVisible);
 
     if (indeedSelector) {
-      const url = indeedSelector.href || indeedSelector.closest('a')?.href || indeedSelector.querySelector('a')?.href || '';
+      const url = resolveAbsUrl(indeedSelector.getAttribute?.('href') || indeedSelector.href || indeedSelector.closest('a')?.getAttribute?.('href') || indeedSelector.closest('a')?.href || indeedSelector.querySelector('a')?.href || '');
       return { type: 'indeed_apply', element: indeedSelector, url };
+    }
+
+    // 2. Check explicit "Apply on company site" / external redirect links BEFORE generic "Apply now" text
+    const companySiteSelector = Array.from(scope.querySelectorAll(
+      'a[aria-label*="Apply on company site" i], a[aria-label*="Apply on employer site" i], #applyButtonLinkContainer a, a[id="applyButtonLinkContainer"], [data-testid="apply-button"] a'
+    )).find(isVisible);
+
+    if (companySiteSelector) {
+      const url = resolveAbsUrl(companySiteSelector.getAttribute?.('href') || companySiteSelector.href || '');
+      return { type: 'company_site', element: companySiteSelector, url };
     }
 
     const indeedByText = allClickables.find(el => {
       const txt = (el.textContent || el.value || '').toLowerCase().replace(/\s+/g, ' ').trim();
       const aria = (el.getAttribute('aria-label') || '').toLowerCase().replace(/\s+/g, ' ').trim();
+      const rawHref = el.getAttribute?.('href') || el.closest?.('a')?.getAttribute?.('href') || el.href || '';
+      const isExternalHint = isExternalRedirectHref(rawHref) ||
+        (/opens in (?:a )?new tab/i.test(aria) && !/smartapply|indeedapply/i.test(rawHref));
+      if (isExternalHint) return false;
       return txt.includes('apply with indeed') || aria.includes('apply with indeed') ||
              txt === 'easily apply' || aria.includes('easily apply') ||
              txt === 'apply now' || aria.includes('apply now');
     });
 
     if (indeedByText) {
-      const url = indeedByText.href || indeedByText.closest('a')?.href || indeedByText.querySelector('a')?.href || '';
+      const url = resolveAbsUrl(indeedByText.getAttribute?.('href') || indeedByText.href || indeedByText.closest('a')?.href || indeedByText.querySelector('a')?.href || '');
       return { type: 'indeed_apply', element: indeedByText, url };
-    }
-
-    // 2. Check for "Apply on company site"
-    const companySiteSelector = Array.from(scope.querySelectorAll(
-      'a[aria-label*="Apply on company site" i], a[aria-label*="Apply on employer site" i], #applyButtonLinkContainer a, a[id="applyButtonLinkContainer"], [data-testid="apply-button"] a'
-    )).find(isVisible);
-
-    if (companySiteSelector) {
-      const url = companySiteSelector.href || companySiteSelector.getAttribute?.('href') || '';
-      return { type: 'company_site', element: companySiteSelector, url };
     }
 
     const companyByText = allClickables.find(el => {
       const txt = (el.textContent || el.value || '').toLowerCase().replace(/\s+/g, ' ').trim();
       const aria = (el.getAttribute('aria-label') || '').toLowerCase().replace(/\s+/g, ' ').trim();
+      const rawHref = el.getAttribute?.('href') || el.closest?.('a')?.getAttribute?.('href') || el.href || '';
       return txt.includes('apply on company site') || aria.includes('apply on company site') ||
              txt.includes('apply on employer site') || aria.includes('apply on employer site') ||
              txt.includes('apply on company website') ||
-             txt.includes('continue to application') || aria.includes('continue to application');
+             txt.includes('continue to application') || aria.includes('continue to application') ||
+             isExternalRedirectHref(rawHref);
     });
 
     if (companyByText) {
-      const url = companyByText.closest('a')?.href || companyByText.querySelector('a')?.href || companyByText.href || companyByText.getAttribute('href') || '';
+      const url = resolveAbsUrl(companyByText.closest('a')?.getAttribute?.('href') || companyByText.closest('a')?.href || companyByText.querySelector('a')?.getAttribute?.('href') || companyByText.querySelector('a')?.href || companyByText.getAttribute?.('href') || companyByText.href || '');
       return { type: 'company_site', element: companyByText, url };
     }
 
@@ -1804,6 +1847,15 @@
       }
 
       if (extRes?.status === 'verified' && extRes.externalJob) {
+        // Re-read live settings in case the user updated rules while external site was loading
+        let activeSettings = settings;
+        try {
+          const refreshed = await chrome.storage.local.get(['autoApplySession']);
+          if (refreshed?.autoApplySession?.settings) {
+            activeSettings = Object.assign({}, settings, refreshed.autoApplySession.settings);
+          }
+        } catch (_) {}
+
         const ext = extRes.externalJob;
         const extEval = evaluateJobFilters({
           phase: 'external',
@@ -1817,7 +1869,7 @@
           externalSalary: ext.salary || '',
           description,
           externalDescription: ext.description || ''
-        }, settings);
+        }, activeSettings);
 
         if (!extEval.passed) {
           log(`⏭️ Skipped after external check: ${extEval.message}`, 'info');
@@ -1826,13 +1878,14 @@
           return extEval.returnStatus;
         }
 
+        const isRedirectOrApplyUrl = (u) => /(?:indeed\.com|indeed\.co\.[a-z]{2})\/(?:rc\/clk|m\/clk|clk|pagead\/a?clk|applystart|leaving|redirect|beta\/indeedapply|post-apply|apply(?:\/|\?|$))/i.test(u) || /smartapply\.indeed\.com|indeedapply\.com|ia\.indeed\.com|secure\.indeed\.com/i.test(u);
         const rawFinalUrl = extRes.finalUrl || ext.finalUrl || '';
-        const isUsableFinalUrl = /^https?:\/\//i.test(rawFinalUrl) && !/indeed\.com\/(?:rc\/clk|clk|pagead\/clk|applystart|leaving|redirect)/i.test(rawFinalUrl);
+        const isUsableFinalUrl = /^https?:\/\//i.test(rawFinalUrl) && !isRedirectOrApplyUrl(rawFinalUrl);
         const saveUrl = isUsableFinalUrl ? rawFinalUrl : (applyInfo.url || jobUrl);
         const saveCompany = (company && company !== 'Unknown Company' && !/^confidential$/i.test(company)) ? company : (ext.company || company);
         const saveLocation = (location && location !== 'Unknown Location') ? location : (ext.location || location);
-        const saveSalary = ext.salary || salaryText;
-        const isUnlistedManualSave = extEval.expInfo?.minYears === null && settings?.unlistedExpAction === 'save';
+        const saveSalary = parseMonthlySalary(ext.salary) ? ext.salary : (salaryText || ext.salary);
+        const isUnlistedManualSave = extEval.expInfo?.minYears === null && activeSettings?.unlistedExpAction === 'save';
         const saveReason = isUnlistedManualSave ? '✅ Verified - Unlisted Exp (Company Site)' : '✅ Verified (Company Site)';
 
         log(`✅ External JD verified for "${jobTitle}" at "${saveCompany}" — matches all filters! Saving for manual apply.`, 'success');
@@ -1858,6 +1911,14 @@
         return 'skipped_external_expired';
       }
 
+      let activeSettingsFail = settings;
+      try {
+        const refreshed = await chrome.storage.local.get(['autoApplySession']);
+        if (refreshed?.autoApplySession?.settings) {
+          activeSettingsFail = Object.assign({}, settings, refreshed.autoApplySession.settings);
+        }
+      } catch (_) {}
+
       const reasonLabelMap = {
         captcha: 'CAPTCHA / Blocked',
         login_wall: 'Login Required',
@@ -1873,7 +1934,11 @@
       };
       const shortLabel = reasonLabelMap[extRes?.reason] || extRes?.detail || 'Unreadable Page';
 
-      if (settings?.unverifiedExternalAction === 'save' && !(reqExp === null && settings?.unlistedExpAction === 'skip')) {
+      if (activeSettingsFail?.unverifiedExternalAction === 'save' && !(reqExp === null && activeSettingsFail?.unlistedExpAction === 'skip')) {
+        const isRedirectOrApplyUrl = (u) => /(?:indeed\.com|indeed\.co\.[a-z]{2})\/(?:rc\/clk|m\/clk|clk|pagead\/a?clk|applystart|leaving|redirect|beta\/indeedapply|post-apply|apply(?:\/|\?|$))/i.test(u) || /smartapply\.indeed\.com|indeedapply\.com|ia\.indeed\.com|secure\.indeed\.com/i.test(u);
+        const safeUnverifiedUrl = (extRes?.finalUrl && /^https?:\/\//i.test(extRes.finalUrl) && !isRedirectOrApplyUrl(extRes.finalUrl))
+          ? extRes.finalUrl
+          : (applyInfo.url && !isRedirectOrApplyUrl(applyInfo.url) ? applyInfo.url : jobUrl);
         log(`⚠️ Could not verify external JD for "${jobTitle}" (${shortLabel}). Saving for manual review as configured.`, 'warning');
         await recordSave({
           jk,
@@ -1881,7 +1946,7 @@
           company,
           location,
           salary: salaryText,
-          url: (extRes?.finalUrl && /^https?:\/\//i.test(extRes.finalUrl)) ? extRes.finalUrl : (applyInfo.url || jobUrl),
+          url: safeUnverifiedUrl,
           indeedUrl: jobUrl,
           externalVerified: false,
           reason: `⚠️ Unverified External: ${shortLabel}`
@@ -1890,7 +1955,7 @@
         return 'saved_company_site_unverified';
       }
 
-      if (reqExp === null && settings?.unlistedExpAction === 'skip' && settings?.unverifiedExternalAction === 'save') {
+      if (reqExp === null && activeSettingsFail?.unlistedExpAction === 'skip' && activeSettingsFail?.unverifiedExternalAction === 'save') {
         log(`⏭️ Skipped: Could not verify external JD for "${jobTitle}" (${shortLabel}) and experience is unlisted (Policy: Skip).`, 'warning');
       } else {
         log(`⏭️ Skipped: Could not verify external JD for "${jobTitle}" (${shortLabel}). Not saving.`, 'warning');
@@ -2055,7 +2120,6 @@
           const freshStats = session.stats || {};
           const freshTotal = (freshStats.applied || 0) + (freshStats.saved || 0);
           if (freshTotal >= maxJobs) {
-            isHalted = true;
             break;
           }
 
@@ -2162,6 +2226,7 @@
       extractStructuredText,
       extractJobDescriptionText,
       waitForJobDetails,
+      inspectApplyButton,
       verifyExternalJobFlow,
       processJobCard
     };
