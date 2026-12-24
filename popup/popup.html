@@ -109,34 +109,34 @@
             <div class="form-group">
               <label for="rule-exp">Max Years of Experience Cutoff</label>
               <input type="number" id="rule-exp" value="1" min="0" max="20">
-              <small class="hint">Jobs requiring more than this will be skipped.</small>
+              <small class="hint">Jobs requiring more than this (on Indeed or external site) will be skipped.</small>
             </div>
             <div class="form-group">
               <label for="rule-salary">Minimum Salary Floor (₹/month)</label>
               <input type="number" id="rule-salary" value="25000" min="0" step="1000" placeholder="e.g. 25000">
-              <small class="hint">Jobs offering less than this will be skipped.</small>
+              <small class="hint">Jobs offering less than this (on Indeed or external site) will be skipped.</small>
             </div>
           </div>
 
           <div class="form-group">
             <label for="rule-unlisted-exp">If Job Has No Experience Listed:</label>
             <select id="rule-unlisted-exp">
-              <option value="apply" selected>Auto-Apply if Indeed Apply / Save if Company Site (Recommended)</option>
-              <option value="save">Always Save to List (Manual Review)</option>
+              <option value="apply" selected>Auto-Apply (Indeed) / Verify &amp; Save (Company Site)</option>
+              <option value="save">Always Save to List (Manual Review, still verifies external JD)</option>
               <option value="skip">Skip Job</option>
             </select>
           </div>
 
           <div class="form-group">
             <label for="rule-blacklist">Negative Keywords / Blacklist (Skip instantly)</label>
-            <input type="text" id="rule-blacklist" placeholder="e.g. intern, unpaid, bpo, telecaller, faculty, teaching, night shift">
-            <small class="hint">Jobs matching any of these words in title or description will be skipped.</small>
+            <input type="text" id="rule-blacklist" placeholder="Leave blank for none, or e.g. intern, unpaid, bpo, telecaller, night shift">
+            <small class="hint">Checked on Indeed and external site JDs. Supports variants (e.g. c++, .net, night-shift), ignores negations (e.g. no night shift). Leave empty to disable.</small>
           </div>
 
           <div class="form-group">
             <label for="rule-company-blacklist">🏢 Blocked Companies / Consultancies (Skip instantly)</label>
             <input type="text" id="rule-company-blacklist" placeholder="e.g. TeamLease, Quess Corp, Adecco, Randstad">
-            <small class="hint">Jobs from these companies/staffing agencies will be skipped automatically.</small>
+            <small class="hint">Checked on both Indeed and external company pages; matching agencies are skipped automatically.</small>
           </div>
 
           <div class="form-group">
@@ -150,7 +150,7 @@
               <input type="checkbox" id="rule-strict-location" checked style="width: 16px; height: 16px; accent-color: #2563eb; cursor: pointer;">
               <span>Strict Location Match (Target City + Remote Only)</span>
             </label>
-            <small class="hint" style="margin-left: 24px;">Skips jobs in other states/cities unless explicitly marked 'Remote'.</small>
+            <small class="hint" style="margin-left: 24px;">Skips jobs in other states/cities (including external site locations) unless non-negated 'Remote'.</small>
           </div>
 
           <div class="form-group">
@@ -158,7 +158,24 @@
               <input type="checkbox" id="rule-easy-apply-only" style="width: 16px; height: 16px; accent-color: #2563eb; cursor: pointer;">
               <span>⚡ Easy Apply Only (Skip External Company Sites)</span>
             </label>
-            <small class="hint" style="margin-left: 24px;">Only apply to jobs with direct 1-click Indeed Apply; skips external redirects without saving.</small>
+            <small class="hint" style="margin-left: 24px;">Only apply to jobs with direct 1-click Indeed Apply; skips external redirects without opening or saving.</small>
+          </div>
+
+          <div class="form-group" id="group-verify-external">
+            <label class="checkbox-label" style="display: flex; align-items: center; gap: 8px; cursor: pointer; margin-top: 4px;">
+              <input type="checkbox" id="rule-verify-external" checked style="width: 16px; height: 16px; accent-color: #2563eb; cursor: pointer;">
+              <span>🌐 Verify External Site Job Descriptions Before Saving</span>
+            </label>
+            <small class="hint" style="margin-left: 24px;">Opens each external company link, reads its JD against all filters above, and saves only matching jobs for manual apply.</small>
+          </div>
+
+          <div class="form-group" id="group-unverified-external">
+            <label for="rule-unverified-external">If External Site Can't Be Read (Login / CAPTCHA / Timeout):</label>
+            <select id="rule-unverified-external">
+              <option value="skip" selected>Skip Job (Only save verified matches)</option>
+              <option value="save">Save for Manual Review</option>
+            </select>
+            <small class="hint">Expired or closed external jobs are always skipped. Rule edits apply live during an active session.</small>
           </div>
 
           <div class="form-row">

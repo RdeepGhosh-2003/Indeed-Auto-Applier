@@ -28,6 +28,50 @@ function isApplyWizardOrAuthUrl(url) {
   );
 }
 
+function isIndeedApplyOnlyUrl(url) {
+  if (!url) return false;
+  const lower = String(url).toLowerCase();
+  return (
+    lower.includes('smartapply.indeed.com') ||
+    lower.includes('indeedapply.com') ||
+    lower.includes('ia.indeed.com') ||
+    lower.includes('/beta/indeedapply') ||
+    lower.includes('/post-apply') ||
+    /https?:\/\/[^/]*indeed\.com\/apply(?:\/|\?|$)/i.test(lower)
+  );
+}
+
+function isExternalRedirectUrl(url) {
+  if (!url) return true;
+  const lower = String(url).toLowerCase();
+  if (lower === 'about:blank' || lower.startsWith('data:text/html')) return true;
+  return /^https?:\/\/[^/]*indeed\.com\/(?:rc\/clk|clk|pagead\/clk|applystart|leaving|redirect)(?:\/|\?|$)/i.test(lower);
+}
+
+function isNonScriptableUrl(url) {
+  if (!url) return false;
+  const lower = String(url).toLowerCase();
+  if (/^(?:chrome|edge|brave|chrome-extension|moz-extension|file|view-source|devtools):/i.test(lower)) return true;
+  if (/\.(?:pdf|doc|docx|zip|rar|xlsx|xls|png|jpg|jpeg|gif)(?:[?#]|$)/i.test(lower)) return true;
+  return false;
+}
+
+function createEmptySkipReasons() {
+  return {
+    blacklist: 0,
+    location: 0,
+    salary: 0,
+    experience: 0,
+    senior: 0,
+    company: 0,
+    easy_apply: 0,
+    external_unverified: 0,
+    unrecognized: 0
+  };
+}
+
+const activeExternalVerifications = new Set();
+
 function isRealJobKey(jk) {
   return Boolean(jk && !String(jk).startsWith('job_'));
 }
@@ -69,7 +113,7 @@ async function updateSessionStatsInternal(delta) {
     const data = await chrome.storage.local.get(['autoApplySession', 'analyticsHistory']);
     const session = data.autoApplySession || { isRunning: false, stats: { scanned: 0, applied: 0, saved: 0, skipped: 0 } };
     session.stats = session.stats || { scanned: 0, applied: 0, saved: 0, skipped: 0 };
-    session.skipReasons = session.skipReasons || { blacklist: 0, location: 0, salary: 0, experience: 0, senior: 0, company: 0, easy_apply: 0, unrecognized: 0 };
+    session.skipReasons = Object.assign(createEmptySkipReasons(), session.skipReasons || {});
     
     if (delta.scanned) session.stats.scanned = Math.max(0, (session.stats.scanned || 0) + delta.scanned);
     if (delta.applied) session.stats.applied = Math.max(0, (session.stats.applied || 0) + delta.applied);
@@ -91,11 +135,11 @@ async function updateSessionStatsInternal(delta) {
         saved: 0,
         skipped: 0,
         sessions: session.isRunning ? 1 : 0,
-        skipReasons: { blacklist: 0, location: 0, salary: 0, experience: 0, senior: 0, company: 0, easy_apply: 0, unrecognized: 0 },
+        skipReasons: createEmptySkipReasons(),
         lastUpdated: Date.now()
       };
     }
-    history[today].skipReasons = history[today].skipReasons || { blacklist: 0, location: 0, salary: 0, experience: 0, senior: 0, company: 0, easy_apply: 0, unrecognized: 0 };
+    history[today].skipReasons = Object.assign(createEmptySkipReasons(), history[today].skipReasons || {});
 
     if (delta.scanned) history[today].scanned = Math.max(0, (history[today].scanned || 0) + delta.scanned);
     if (delta.applied) history[today].applied = Math.max(0, (history[today].applied || 0) + delta.applied);
@@ -137,6 +181,42 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     handleStopAutoApply()
       .then(res => sendResponse(res))
       .catch(err => sendResponse({ success: false, error: err.message }));
+    return true;
+  }
+
+  if (request.action === 'UPDATE_SESSION_SETTINGS' && request.settings) {
+    enqueueStorageOp(async () => {
+      const data = await chrome.storage.local.get(['autoApplySession']);
+      const session = data.autoApplySession;
+      if (!session || !session.isRunning) return { success: true, appliedLive: false };
+      session.settings = Object.assign({}, session.settings || {}, request.settings);
+      await chrome.storage.local.set({ autoApplySession: session });
+      await appendSessionLog('⚙️ Live rules updated — changes will apply to the next job card.', 'info');
+      return { success: true, appliedLive: true };
+    })
+      .then(res => sendResponse(res))
+      .catch(err => sendResponse({ success: false, error: err.message }));
+    return true;
+  }
+
+  if (request.action === 'VERIFY_EXTERNAL_JOB_START' && request.job) {
+    handleStartExternalJobCheck(request.job, request.targetUrl || '', sender)
+      .then(res => sendResponse(res))
+      .catch(err => sendResponse({ success: false, error: err.message }));
+    return true;
+  }
+
+  if (request.action === 'GET_EXTERNAL_CHECK_STATUS') {
+    handleGetExternalCheckStatus(request.checkId)
+      .then(res => sendResponse(res))
+      .catch(err => sendResponse({ status: 'failed', reason: 'error', detail: err.message }));
+    return true;
+  }
+
+  if (request.action === 'CANCEL_EXTERNAL_CHECK') {
+    handleCancelExternalCheck(request.checkId)
+      .then(res => sendResponse(res))
+      .catch(() => sendResponse({ ok: false }));
     return true;
   }
 
@@ -314,7 +394,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
   if (request.action === 'CHECK_CRAWLER_TAB') {
     enqueueStorageOp(async () => {
-      const data = await chrome.storage.local.get(['autoApplySession']);
+      const data = await chrome.storage.local.get(['autoApplySession', 'pendingExternalCheck']);
       const session = data?.autoApplySession;
       if (!session || !session.isRunning) {
         return { isAllowed: false, reason: 'session_not_running' };
@@ -326,6 +406,13 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       }
 
       const senderTabId = sender?.tab?.id;
+      const extCheck = data?.pendingExternalCheck;
+      if (
+        (senderTabId && extCheck?.tabId && senderTabId === extCheck.tabId) ||
+        isExternalRedirectUrl(senderUrl)
+      ) {
+        return { isAllowed: false, reason: 'external_check_tab' };
+      }
       if (!senderTabId) {
         return { isAllowed: true };
       }
@@ -455,7 +542,7 @@ async function handleStartAutoApply(customSettings) {
     settings: settings,
     targetQuery: rawQuery,
     stats: { scanned: 0, applied: 0, saved: 0, skipped: 0 },
-    skipReasons: { blacklist: 0, location: 0, salary: 0, experience: 0, senior: 0, company: 0, easy_apply: 0, unrecognized: 0 },
+    skipReasons: createEmptySkipReasons(),
     processedJks: []
   };
 
@@ -469,7 +556,7 @@ async function handleStartAutoApply(customSettings) {
       saved: 0,
       skipped: 0,
       sessions: 0,
-      skipReasons: { blacklist: 0, location: 0, salary: 0, experience: 0, senior: 0, company: 0, easy_apply: 0, unrecognized: 0 },
+      skipReasons: createEmptySkipReasons(),
       lastUpdated: Date.now()
     };
   }
@@ -481,7 +568,8 @@ async function handleStartAutoApply(customSettings) {
       autoApplySession: session,
       sessionLogs: [],
       analyticsHistory: history,
-      pendingApply: null
+      pendingApply: null,
+      pendingExternalCheck: null
     });
   });
 
@@ -499,10 +587,17 @@ async function handleStartAutoApply(customSettings) {
 
 // Stop auto apply handler
 async function handleStopAutoApply() {
+  let extTabToClose = null;
+  let extSourceTabId = null;
+
   await enqueueStorageOp(async () => {
-    const data = await chrome.storage.local.get(['autoApplySession', 'sessionHistory']);
+    const data = await chrome.storage.local.get(['autoApplySession', 'sessionHistory', 'pendingExternalCheck']);
     const session = data.autoApplySession || {};
     session.isRunning = false;
+    if (data.pendingExternalCheck) {
+      extTabToClose = data.pendingExternalCheck.tabId || null;
+      extSourceTabId = data.pendingExternalCheck.sourceTabId || null;
+    }
 
     if (session.startTime) {
       const sessionHistory = data.sessionHistory || [];
@@ -519,11 +614,15 @@ async function handleStopAutoApply() {
         status: 'stopped'
       });
       if (sessionHistory.length > 100) sessionHistory.pop();
-      await chrome.storage.local.set({ autoApplySession: session, sessionHistory, pendingApply: null });
+      await chrome.storage.local.set({ autoApplySession: session, sessionHistory, pendingApply: null, pendingExternalCheck: null });
     } else {
-      await chrome.storage.local.set({ autoApplySession: session, pendingApply: null });
+      await chrome.storage.local.set({ autoApplySession: session, pendingApply: null, pendingExternalCheck: null });
     }
   });
+
+  if (extTabToClose && extTabToClose !== extSourceTabId) {
+    await closeExternalCheckTab(extTabToClose, extSourceTabId);
+  }
 
   await appendSessionLog('⏹ Auto-Apply session stopped by user.', 'warning');
 
@@ -568,6 +667,9 @@ function handleSaveJob(job, countScanned = false, applyId = null) {
     } else {
       saved[existingIndex].savedAt = new Date().toISOString();
       if (job.reason) saved[existingIndex].reason = job.reason;
+      if (job.externalVerified !== undefined) saved[existingIndex].externalVerified = job.externalVerified;
+      if (job.indeedUrl) saved[existingIndex].indeedUrl = job.indeedUrl;
+      if (job.externalVerified && job.url) saved[existingIndex].url = job.url;
       await chrome.storage.local.set({ savedJobs: saved });
       await updateSessionStatsInternal(statsDelta);
       await appendSessionLog(`📋 Updated Saved Job: "${job.title}" (${job.reason || 'Review'})`, 'info');
@@ -936,9 +1038,9 @@ async function handleSessionCompletedInternal(summary = {}) {
       status: 'completed'
     });
     if (sessionHistory.length > 100) sessionHistory.pop();
-    await chrome.storage.local.set({ autoApplySession: session, sessionHistory, pendingApply: null });
+    await chrome.storage.local.set({ autoApplySession: session, sessionHistory, pendingApply: null, pendingExternalCheck: null });
   } else {
-    await chrome.storage.local.set({ autoApplySession: session, pendingApply: null });
+    await chrome.storage.local.set({ autoApplySession: session, pendingApply: null, pendingExternalCheck: null });
   }
 
   const msg = `🎉 Session completed! Applied: ${finalStats.applied}, Saved: ${finalStats.saved}, Skipped: ${finalStats.skipped}`;
@@ -967,11 +1069,833 @@ function handleSessionCompleted(summary = {}) {
   return enqueueStorageOp(() => handleSessionCompletedInternal(summary));
 }
 
+// Self-contained extractor injected into external company career pages (and their iframes)
+function extractExternalJobPage() {
+  const norm = (str) => String(str || '')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, ' ')
+    .replace(/[\u2010-\u2015\u2212\u2013\u2014]/g, '-')
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/\uFF0B/g, '+')
+    .replace(/≥/g, '>=')
+    .replace(/≤/g, '<=');
+
+  const cleanLines = (text) => norm(text)
+    .split('\n')
+    .map(l => l.replace(/[ \t]+/g, ' ').trim())
+    .filter(Boolean)
+    .join('\n');
+
+  const nodeToStructuredText = (root, removeNoise = false) => {
+    if (!root) return '';
+    try {
+      const clone = root.cloneNode(true);
+      if (removeNoise) {
+        const noise = [
+          'script', 'style', 'noscript', 'svg', 'iframe', 'template',
+          'header', 'nav', 'footer', 'aside',
+          '[role="banner"]', '[role="navigation"]', '[role="contentinfo"]',
+          '[id*="cookie" i]', '[class*="cookie" i]', '[id*="onetrust" i]', '[class*="onetrust" i]',
+          '[class*="similar-job" i]', '[class*="similarJob" i]', '[data-testid*="similar" i]',
+          '[class*="related-job" i]', '[class*="relatedJob" i]', '[class*="recommended" i]',
+          '[class*="breadcrumb" i]', '[class*="share-btn" i]', '[class*="social-share" i]',
+          '[data-testid*="report" i]', '[class*="ReportJob" i]', '[id*="mosaic-vj" i]'
+        ];
+        clone.querySelectorAll(noise.join(',')).forEach(el => el.remove());
+      } else {
+        clone.querySelectorAll('script, style, noscript, svg, template').forEach(el => el.remove());
+      }
+      clone.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
+      const blocks = 'p, div, li, tr, h1, h2, h3, h4, h5, h6, section, article, ul, ol, dt, dd, blockquote';
+      clone.querySelectorAll(blocks).forEach(el => {
+        if (el.parentNode) el.appendChild((el.ownerDocument || document).createTextNode('\n'));
+      });
+      return cleanLines(clone.textContent || '');
+    } catch (_) {
+      return cleanLines(root.innerText || root.textContent || '');
+    }
+  };
+
+  const htmlToText = (html) => {
+    if (!html) return '';
+    const str = String(html);
+    if (!/[<>]/.test(str)) return cleanLines(str);
+    try {
+      const parsed = new DOMParser().parseFromString(str, 'text/html');
+      return nodeToStructuredText(parsed.body, false);
+    } catch (_) {
+      return cleanLines(str.replace(/<[^>]+>/g, '\n'));
+    }
+  };
+
+  const flattenTextField = (val) => {
+    if (!val) return '';
+    if (typeof val === 'string') return htmlToText(val);
+    if (Array.isArray(val)) return val.map(flattenTextField).filter(Boolean).join('\n');
+    if (typeof val === 'object') {
+      if (val.monthsOfExperience !== undefined && val.monthsOfExperience !== null) {
+        const months = Number(val.monthsOfExperience);
+        if (Number.isFinite(months) && months >= 0) {
+          const yrs = Math.round((months / 12) * 10) / 10;
+          return `${yrs} years of experience required`;
+        }
+      }
+      if (val.name) return flattenTextField(val.name);
+      if (val.credentialCategory) return flattenTextField(val.credentialCategory);
+      if (val.description) return flattenTextField(val.description);
+    }
+    return '';
+  };
+
+  const extractJsonLdJobPosting = () => {
+    const scripts = Array.from(document.querySelectorAll('script[type="application/ld+json"]'));
+    const found = [];
+
+    const visit = (node, depth = 0) => {
+      if (!node || depth > 5) return;
+      if (Array.isArray(node)) {
+        node.forEach(item => visit(item, depth + 1));
+        return;
+      }
+      if (typeof node !== 'object') return;
+      const t = node['@type'];
+      const isJob = t === 'JobPosting' || (Array.isArray(t) && t.includes('JobPosting'));
+      if (isJob) found.push(node);
+      if (node['@graph']) visit(node['@graph'], depth + 1);
+      if (node.mainEntity) visit(node.mainEntity, depth + 1);
+    };
+
+    for (const s of scripts) {
+      const raw = (s.textContent || '').trim();
+      if (!raw) continue;
+      try {
+        visit(JSON.parse(raw), 0);
+      } catch (_) {}
+    }
+
+    if (found.length === 0) return null;
+    const jp = found[0];
+
+    const title = norm(jp.title || '').trim();
+    const company = typeof jp.hiringOrganization === 'string'
+      ? norm(jp.hiringOrganization).trim()
+      : norm(jp.hiringOrganization?.name || '').trim();
+
+    const locParts = [];
+    const jobLocType = Array.isArray(jp.jobLocationType) ? jp.jobLocationType.join(' ') : String(jp.jobLocationType || '');
+    if (/telecommute|remote/i.test(jobLocType)) locParts.push('Remote');
+    const rawLocs = Array.isArray(jp.jobLocation) ? jp.jobLocation : (jp.jobLocation ? [jp.jobLocation] : []);
+    for (const loc of rawLocs) {
+      const addr = loc?.address || loc;
+      if (typeof addr === 'string') {
+        locParts.push(norm(addr).trim());
+      } else if (addr && typeof addr === 'object') {
+        const country = typeof addr.addressCountry === 'object' ? addr.addressCountry?.name : addr.addressCountry;
+        const piece = [addr.addressLocality, addr.addressRegion, country].filter(Boolean).map(v => norm(v).trim()).join(', ');
+        if (piece) locParts.push(piece);
+      }
+    }
+    const location = Array.from(new Set(locParts.filter(Boolean))).join(' | ');
+
+    let salary = '';
+    const bs = jp.baseSalary;
+    if (bs && typeof bs === 'object') {
+      const currency = norm(bs.currency || bs.value?.currency || '').trim();
+      const valObj = (bs.value && typeof bs.value === 'object') ? bs.value : bs;
+      const minV = valObj.minValue;
+      const maxV = valObj.maxValue;
+      const exactV = valObj.value;
+      const unit = norm(valObj.unitText || bs.unitText || '').trim();
+      const rangeStr = (minV !== undefined && maxV !== undefined)
+        ? `${minV} - ${maxV}`
+        : (exactV !== undefined ? `${exactV}` : (minV !== undefined ? `${minV}` : (maxV !== undefined ? `${maxV}` : '')));
+      if (rangeStr) {
+        salary = `${currency ? currency + ' ' : ''}${rangeStr}${unit ? ' per ' + unit : ''}`.trim();
+      }
+    } else if (typeof bs === 'string') {
+      salary = norm(bs).trim();
+    }
+
+    const sections = [
+      flattenTextField(jp.description),
+      flattenTextField(jp.qualifications),
+      flattenTextField(jp.responsibilities),
+      flattenTextField(jp.skills),
+      flattenTextField(jp.experienceRequirements),
+      flattenTextField(jp.educationRequirements)
+    ].filter(Boolean);
+    const description = cleanLines(sections.join('\n'));
+
+    let isExpired = false;
+    if (jp.validThrough) {
+      const vt = Date.parse(jp.validThrough);
+      if (Number.isFinite(vt) && Date.now() > vt + 86400000) {
+        isExpired = true;
+      }
+    }
+
+    return { title, company, location, salary, description, isExpired };
+  };
+
+  const isVisibleEl = (el) => {
+    if (!el) return false;
+    if (el.offsetWidth > 0 || el.offsetHeight > 0) return true;
+    const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+    return Boolean(style && style.display !== 'none' && style.visibility !== 'hidden');
+  };
+
+  const pickShortText = (selectors, requireDigit = false) => {
+    for (const sel of selectors) {
+      const nodes = document.querySelectorAll(sel);
+      for (const el of nodes) {
+        if (!isVisibleEl(el)) continue;
+        const txt = norm(el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!txt || txt.length > 140) continue;
+        if (requireDigit && !/\d/.test(txt)) continue;
+        return txt;
+      }
+    }
+    return '';
+  };
+
+  const frameUrl = window.location.href || '';
+  const isTopFrame = window === window.top;
+  const pageTitle = norm(document.title || '').trim();
+  const h1Text = pickShortText(['[data-automation-id="jobPostingHeader"]', 'h1[itemprop="title"]', 'h1']);
+  const ogTitle = norm(document.querySelector('meta[property="og:title"]')?.getAttribute('content') || '').trim();
+  const stripSiteSuffix = (t) => t.replace(/\s*[|\-–—]\s*(?:careers?|jobs?|apply|greenhouse|lever|workday|ashby|smartrecruiters|naukri|linkedin|indeed).*$/i, '').trim();
+
+  const jsonLd = extractJsonLdJobPosting();
+
+  const dedicatedSelectors = [
+    '[data-automation-id="jobPostingDescription"]',
+    '#jobDescriptionText',
+    '[data-testid="jobDescriptionText"]',
+    '[data-qa="job-description"]',
+    '[data-test="job-description"]',
+    '[itemprop="description"]',
+    '[data-testid*="job-description" i]',
+    '[data-testid*="jobDescription" i]',
+    '.job__description',
+    '[class*="job-post-content" i]',
+    '.posting-page .content',
+    '.section-wrapper.page-full-width',
+    '.job-sections',
+    '[class*="ashby-job-posting-brief-description" i]',
+    '.ashby-job-posting-left-pane',
+    '.iCIMS_JobContent',
+    '.iCIMS_InfoMsg_Job',
+    '.BambooHR-ATS-Description',
+    '.ResAts__content',
+    '.requisitionDescriptionInterface',
+    '.job-details__description',
+    '[data-bind*="description"]',
+    '[class*="jd-container" i]',
+    '[class*="job-desc" i]',
+    '[class*="jobDesc" i]',
+    '[id*="job-desc" i]',
+    '[id*="jobDesc" i]',
+    '.show-more-less-html__markup',
+    '.description__text',
+    '#content .job-post'
+  ];
+
+  let domDesc = '';
+  let hasDedicatedDescSelector = false;
+  for (const sel of dedicatedSelectors) {
+    const matches = Array.from(document.querySelectorAll(sel));
+    for (const el of matches) {
+      if (!isVisibleEl(el)) continue;
+      const txt = nodeToStructuredText(el, true);
+      if (txt.length >= 80 && txt.length > domDesc.length) {
+        domDesc = txt;
+        hasDedicatedDescSelector = true;
+      }
+    }
+    if (hasDedicatedDescSelector && domDesc.length >= 200) break;
+  }
+
+  let fallbackDesc = '';
+  if (!hasDedicatedDescSelector) {
+    const mainCandidates = [
+      document.querySelector('article'),
+      document.querySelector('main'),
+      document.querySelector('[role="main"]'),
+      document.body
+    ].filter(Boolean);
+    for (const root of mainCandidates) {
+      const txt = nodeToStructuredText(root, true);
+      if (txt.length > fallbackDesc.length) {
+        fallbackDesc = txt;
+        if (txt.length >= 250) break;
+      }
+    }
+  }
+
+  const domLocation = pickShortText([
+    '[data-automation-id="locations"]',
+    '[itemprop="jobLocation"]',
+    '.posting-categories .location',
+    '.location',
+    '[data-testid*="location" i]',
+    '[class*="job-location" i]',
+    '[class*="jobLocation" i]'
+  ]);
+
+  const domSalary = pickShortText([
+    '[itemprop="baseSalary"]',
+    '[data-testid*="salary" i]',
+    '[class*="salary" i]',
+    '[data-automation-id*="compensation" i]'
+  ], true);
+
+  const domCompany = norm(
+    document.querySelector('meta[property="og:site_name"]')?.getAttribute('content') ||
+    pickShortText(['[itemprop="hiringOrganization"]', '[data-testid*="company-name" i]', '[class*="company-name" i]', '[class*="companyName" i]']) ||
+    ''
+  ).trim();
+
+  const title = (jsonLd?.title || h1Text || stripSiteSuffix(ogTitle) || stripSiteSuffix(pageTitle) || '').trim();
+  const company = (jsonLd?.company || domCompany || '').trim();
+  const location = (jsonLd?.location || domLocation || '').trim();
+  const salary = (jsonLd?.salary || domSalary || '').trim();
+
+  let description = '';
+  if (jsonLd?.description && hasDedicatedDescSelector) {
+    const combined = `${jsonLd.description}\n${domDesc}`;
+    description = cleanLines(combined);
+  } else if (jsonLd?.description && jsonLd.description.length >= 100) {
+    description = jsonLd.description;
+  } else if (hasDedicatedDescSelector) {
+    description = domDesc;
+  } else {
+    description = fallbackDesc;
+  }
+
+  const descLength = description.length;
+  const lowerBody = cleanLines(document.body?.textContent || '').toLowerCase();
+  const lowerTitle = `${pageTitle}\n${h1Text}`.toLowerCase();
+  const lowerUrl = frameUrl.toLowerCase();
+
+  // Expired / closed check (explicit banner or short page)
+  const expiredBannerRe = /\b(?:this\s+)?job\s+(?:is\s+)?(?:no\s+longer\s+available|has\s+expired|posting\s+has\s+closed|posting\s+is\s+closed|not\s+found|has\s+been\s+removed|has\s+been\s+filled)\b|\bposition\s+(?:has\s+been\s+filled|is\s+no\s+longer\s+available|is\s+closed)\b|\bno\s+longer\s+accepting\s+applications\b|\bthis\s+role\s+(?:has\s+been\s+filled|is\s+closed|is\s+no\s+longer\s+open)\b|\brequisition\s+(?:is\s+)?(?:closed|no\s+longer\s+open)\b/i;
+  const notFoundRe = /\b(?:404\s*(?:error|not\s+found)|page\s+not\s+found|sorry,?\s*we\s+couldn'?t\s+find\s+(?:that|this)\s+(?:page|job))\b/i;
+
+  if (jsonLd?.isExpired) {
+    return {
+      frameUrl, isTopFrame, status: 'expired', detail: 'JobPosting validThrough expired',
+      title, company, location, salary, description, hasJobPostingJsonLd: true, hasDedicatedDescSelector, descLength
+    };
+  }
+  if (expiredBannerRe.test(lowerTitle) || (lowerBody.length < 1800 && (expiredBannerRe.test(lowerBody) || notFoundRe.test(lowerBody))) || notFoundRe.test(lowerTitle)) {
+    return {
+      frameUrl, isTopFrame, status: 'expired', detail: 'Job posting expired or not found',
+      title, company, location, salary, description, hasJobPostingJsonLd: Boolean(jsonLd), hasDedicatedDescSelector, descLength
+    };
+  }
+
+  // Explicit closed-banner element even when stale JD still renders below
+  const bannerEls = Array.from(document.querySelectorAll('[role="alert"], [class*="closed" i], [class*="expired" i], [class*="banner" i], [data-automation-id*="error" i]'));
+  for (const b of bannerEls) {
+    if (!isVisibleEl(b)) continue;
+    const bt = norm(b.textContent || '').trim();
+    if (bt.length > 0 && bt.length < 220 && expiredBannerRe.test(bt)) {
+      return {
+        frameUrl, isTopFrame, status: 'expired', detail: bt.slice(0, 80),
+        title, company, location, salary, description, hasJobPostingJsonLd: Boolean(jsonLd), hasDedicatedDescSelector, descLength
+      };
+    }
+  }
+
+  // Captcha / Cloudflare bot wall (only if no genuine JD is visible)
+  const hasStrongJd = Boolean((jsonLd?.description && jsonLd.description.length >= 120) || (hasDedicatedDescSelector && descLength >= 250) || descLength >= 500);
+  if (!hasStrongJd) {
+    const hasChallengeDom = Boolean(document.querySelector('#challenge-running, #cf-challenge-running, iframe[src*="challenges.cloudflare.com"], form#challenge-form'));
+    const captchaTitle = /\b(?:just\s+a\s+moment|attention\s+required|access\s+denied|verify\s+you\s+are\s+human)\b/i.test(pageTitle);
+    const captchaBody = lowerBody.length < 1500 && /\b(?:checking\s+your\s+browser|verify\s+you\s+are\s+human|unusual\s+traffic|enable\s+javascript\s+and\s+cookies|access\s+denied|are\s+you\s+a\s+robot)\b/i.test(lowerBody);
+    if (hasChallengeDom || captchaTitle || captchaBody) {
+      return {
+        frameUrl, isTopFrame, status: 'captcha', detail: 'CAPTCHA or bot protection detected',
+        title, company, location, salary, description, hasJobPostingJsonLd: Boolean(jsonLd), hasDedicatedDescSelector, descLength
+      };
+    }
+  }
+
+  // Login wall (only if no genuine JD is visible)
+  const hasVisiblePassword = Array.from(document.querySelectorAll('input[type="password"]')).some(isVisibleEl);
+  const loginUrl = /\/(?:login|signin|sign-in|log-in|sso)(?:\/|\?|$)/i.test(lowerUrl);
+  const loginTitle = /^(?:sign\s*in|log\s*in|login|create\s+an?\s+account)\b/i.test(pageTitle);
+  if (!hasStrongJd && descLength < 300 && (hasVisiblePassword || loginUrl || loginTitle)) {
+    return {
+      frameUrl, isTopFrame, status: 'login_wall', detail: 'Login required to view job description',
+      title, company, location, salary, description, hasJobPostingJsonLd: Boolean(jsonLd), hasDedicatedDescSelector, descLength
+    };
+  }
+
+  // Still loading / skeleton
+  if (descLength < 80) {
+    return {
+      frameUrl, isTopFrame, status: 'loading', detail: 'Waiting for page content',
+      title, company, location, salary, description, hasJobPostingJsonLd: Boolean(jsonLd), hasDedicatedDescSelector, descLength
+    };
+  }
+
+  // Generic careers landing/listing page guard (avoid scanning unrelated job links)
+  if (!jsonLd && !hasDedicatedDescSelector) {
+    const jobLinks = document.querySelectorAll('a[href*="job"], a[href*="career"], a[href*="position"], a[href*="opening"]').length;
+    const hasJdCues = /\b(?:responsibilities|requirements|qualifications|about\s+the\s+role|job\s+description|what\s+you(?:'ll|\s+will)\s+do|what\s+we(?:'re|\s+are)\s+looking\s+for|skills\s+required|key\s+skills|experience\s+required|years?\s+of\s+experience|role\s+and\s+responsibilities)\b/i.test(description);
+    if (jobLinks >= 6 && !hasJdCues) {
+      return {
+        frameUrl, isTopFrame, status: 'not_a_job_page', detail: 'Redirected to generic careers listing',
+        title, company, location, salary, description, hasJobPostingJsonLd: false, hasDedicatedDescSelector: false, descLength
+      };
+    }
+  }
+
+  return {
+    frameUrl,
+    isTopFrame,
+    status: 'ok',
+    detail: jsonLd ? 'json-ld' : (hasDedicatedDescSelector ? 'jd-selector' : 'main-content'),
+    title,
+    company,
+    location,
+    salary,
+    description,
+    hasJobPostingJsonLd: Boolean(jsonLd && jsonLd.description && jsonLd.description.length >= 80),
+    hasDedicatedDescSelector,
+    descLength
+  };
+}
+
+function isIgnoredFrameUrl(url) {
+  if (!url) return false;
+  const lower = String(url).toLowerCase();
+  return /recaptcha|hcaptcha|doubleclick|googlesyndication|googletagmanager|google-analytics|facebook\.com\/tr|linkedin\.com\/px|hotjar|clarity\.ms|about:blank/i.test(lower);
+}
+
+function mergeExternalFrameResults(frameResults, tabUrl) {
+  const valid = (frameResults || [])
+    .map(f => f?.result)
+    .filter(r => r && !isIgnoredFrameUrl(r.frameUrl));
+
+  if (valid.length === 0) {
+    return { status: 'loading', detail: 'No accessible frames yet', finalUrl: tabUrl || '' };
+  }
+
+  const topFrame = valid.find(r => r.isTopFrame) || valid[0];
+  const okFrames = valid.filter(r => r.status === 'ok');
+
+  let best = null;
+  const jsonLdOk = okFrames.filter(r => r.hasJobPostingJsonLd);
+  if (jsonLdOk.length > 0) {
+    best = jsonLdOk.find(r => r.isTopFrame) || jsonLdOk.sort((a, b) => b.descLength - a.descLength)[0];
+  } else {
+    const dedicatedOk = okFrames.filter(r => r.hasDedicatedDescSelector && r.descLength >= 120);
+    if (dedicatedOk.length > 0) {
+      best = dedicatedOk.sort((a, b) => b.descLength - a.descLength)[0];
+    } else {
+      const genericOk = okFrames.filter(r => r.descLength >= 180);
+      if (genericOk.length > 0) {
+        best = genericOk.sort((a, b) => b.descLength - a.descLength)[0];
+      }
+    }
+  }
+
+  if (best) {
+    return {
+      status: 'ok',
+      detail: best.detail,
+      finalUrl: tabUrl || best.frameUrl || '',
+      title: best.title || topFrame.title || '',
+      company: best.company || topFrame.company || '',
+      location: best.location || topFrame.location || '',
+      salary: best.salary || topFrame.salary || '',
+      description: best.description || '',
+      hasJobPostingJsonLd: best.hasJobPostingJsonLd,
+      hasDedicatedDescSelector: best.hasDedicatedDescSelector,
+      descLength: best.descLength
+    };
+  }
+
+  const expiredFrame = valid.find(r => r.status === 'expired');
+  if (expiredFrame && !okFrames.some(r => r.descLength >= 250)) {
+    return {
+      status: 'expired',
+      detail: expiredFrame.detail || 'Job expired',
+      finalUrl: tabUrl || expiredFrame.frameUrl || ''
+    };
+  }
+
+  return {
+    status: topFrame.status || 'loading',
+    detail: topFrame.detail || '',
+    finalUrl: tabUrl || topFrame.frameUrl || '',
+    title: topFrame.title || '',
+    company: topFrame.company || '',
+    location: topFrame.location || '',
+    salary: topFrame.salary || '',
+    description: topFrame.description || '',
+    hasJobPostingJsonLd: topFrame.hasJobPostingJsonLd,
+    hasDedicatedDescSelector: topFrame.hasDedicatedDescSelector,
+    descLength: topFrame.descLength || 0
+  };
+}
+
+async function closeExternalCheckTab(tabId, sourceTabId) {
+  if (!tabId) return;
+  try {
+    if (sourceTabId && sourceTabId !== tabId) {
+      await chrome.tabs.update(sourceTabId, { active: true }).catch(() => {});
+    }
+    await chrome.tabs.remove(tabId).catch(() => {});
+  } catch (_) {}
+}
+
+function delayMs(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+async function finishExternalCheck(checkId, update) {
+  let tabToClose = null;
+  let sourceTabId = null;
+
+  await enqueueStorageOp(async () => {
+    const data = await chrome.storage.local.get(['pendingExternalCheck']);
+    const pending = data.pendingExternalCheck;
+    if (!pending || pending.id !== checkId) return;
+    if (pending.status === 'verified' || pending.status === 'expired' || pending.status === 'failed' || pending.status === 'cancelled') {
+      return;
+    }
+    Object.assign(pending, update, { completedAt: Date.now(), lastActivityAt: Date.now() });
+    tabToClose = pending.tabId || null;
+    sourceTabId = pending.sourceTabId || null;
+    await chrome.storage.local.set({ pendingExternalCheck: pending });
+  });
+
+  if (tabToClose && tabToClose !== sourceTabId) {
+    await closeExternalCheckTab(tabToClose, sourceTabId);
+  }
+}
+
+async function runExternalJobVerification(checkId) {
+  if (!checkId || activeExternalVerifications.has(checkId)) return;
+  activeExternalVerifications.add(checkId);
+
+  const startedAt = Date.now();
+  const maxWaitMs = 22000;
+  let lastExpiredAt = 0;
+  let blockerSince = 0;
+  let blockerStatus = null;
+  let shortOkSince = 0;
+  let firstShortJd = null;
+  let redirectWaitLogged = false;
+
+  try {
+    while (Date.now() - startedAt < maxWaitMs) {
+      const state = await chrome.storage.local.get(['pendingExternalCheck', 'autoApplySession']);
+      const pending = state.pendingExternalCheck;
+      if (!pending || pending.id !== checkId) return;
+      if (pending.status === 'cancelled' || pending.status === 'verified' || pending.status === 'expired' || pending.status === 'failed') {
+        return;
+      }
+      if (state.autoApplySession && !state.autoApplySession.isRunning) {
+        await finishExternalCheck(checkId, { status: 'cancelled', reason: 'halted', detail: 'Session stopped' });
+        return;
+      }
+
+      const tabId = pending.tabId;
+      if (!tabId) {
+        if (Date.now() - startedAt >= 6000) {
+          await finishExternalCheck(checkId, { status: 'failed', reason: 'no_tab_opened', detail: 'External link did not open a tab' });
+          return;
+        }
+        await delayMs(400);
+        continue;
+      }
+
+      let tab;
+      try {
+        tab = await chrome.tabs.get(tabId);
+      } catch (_) {
+        await finishExternalCheck(checkId, { status: 'failed', reason: 'tab_closed', detail: 'External tab was closed' });
+        return;
+      }
+
+      const tabUrl = tab.url || tab.pendingUrl || '';
+      const elapsed = Date.now() - startedAt;
+
+      if (isIndeedApplyOnlyUrl(tabUrl)) {
+        await finishExternalCheck(checkId, { status: 'failed', reason: 'redirected_to_indeed_apply', detail: 'Redirected to Indeed Apply wizard', finalUrl: tabUrl });
+        return;
+      }
+
+      if (isNonScriptableUrl(tabUrl)) {
+        await finishExternalCheck(checkId, { status: 'failed', reason: 'non_html_page', detail: 'Non-HTML or restricted URL', finalUrl: tabUrl });
+        return;
+      }
+
+      if (isExternalRedirectUrl(tabUrl)) {
+        if (!redirectWaitLogged && elapsed > 4000) {
+          redirectWaitLogged = true;
+          await appendSessionLog('⏳ Waiting for Indeed redirect to reach external website...', 'info');
+        }
+        if (elapsed >= 14000) {
+          await finishExternalCheck(checkId, { status: 'failed', reason: 'redirect_stuck', detail: 'Redirect did not reach company site', finalUrl: tabUrl });
+          return;
+        }
+        await delayMs(700);
+        continue;
+      }
+
+      // Give brand-new navigation a brief moment before first script injection
+      if (tab.status === 'loading' && elapsed < 3000) {
+        await delayMs(700);
+        continue;
+      }
+
+      let frameResults = null;
+      try {
+        frameResults = await chrome.scripting.executeScript({
+          target: { tabId, allFrames: true },
+          func: extractExternalJobPage
+        });
+      } catch (execErr) {
+        await delayMs(900);
+        continue;
+      }
+
+      const merged = mergeExternalFrameResults(frameResults, tabUrl);
+
+      if (merged.status === 'ok') {
+        blockerStatus = null;
+        blockerSince = 0;
+        lastExpiredAt = 0;
+
+        // If we got a rich JD or JSON-LD, accept immediately; if short (< 600 chars), allow 1 short settle for SPAs (e.g. Workday)
+        const isRich = merged.hasJobPostingJsonLd || merged.descLength >= 600;
+        if (isRich) {
+          await finishExternalCheck(checkId, {
+            status: 'verified',
+            reason: 'ok',
+            detail: merged.detail,
+            finalUrl: tabUrl,
+            externalJob: merged
+          });
+          return;
+        }
+
+        if (!firstShortJd) {
+          firstShortJd = merged;
+          shortOkSince = Date.now();
+        } else if (merged.descLength > firstShortJd.descLength) {
+          firstShortJd = merged;
+        }
+        if (Date.now() - shortOkSince >= 1800) {
+          await finishExternalCheck(checkId, {
+            status: 'verified',
+            reason: 'ok',
+            detail: firstShortJd.detail,
+            finalUrl: tabUrl,
+            externalJob: firstShortJd
+          });
+          return;
+        }
+        await delayMs(900);
+        continue;
+      }
+
+      if (merged.status === 'expired') {
+        if (!lastExpiredAt) {
+          lastExpiredAt = Date.now();
+        } else if (Date.now() - lastExpiredAt >= 1800 && (tab.status === 'complete' || elapsed >= 6000)) {
+          await finishExternalCheck(checkId, {
+            status: 'expired',
+            reason: 'expired',
+            detail: merged.detail || 'Job posting expired or closed',
+            finalUrl: tabUrl
+          });
+          return;
+        }
+        await delayMs(900);
+        continue;
+      }
+
+      if (merged.status === 'captcha' || merged.status === 'login_wall' || merged.status === 'not_a_job_page') {
+        if (blockerStatus !== merged.status) {
+          blockerStatus = merged.status;
+          blockerSince = Date.now();
+        } else if (tab.status === 'complete' && Date.now() - blockerSince >= (merged.status === 'not_a_job_page' ? 3000 : 4500)) {
+          await finishExternalCheck(checkId, {
+            status: 'failed',
+            reason: merged.status,
+            detail: merged.detail,
+            finalUrl: tabUrl
+          });
+          return;
+        }
+        await delayMs(1000);
+        continue;
+      }
+
+      // loading / empty
+      if (firstShortJd && tab.status === 'complete' && Date.now() - shortOkSince >= 2500) {
+        await finishExternalCheck(checkId, {
+          status: 'verified',
+          reason: 'ok',
+          detail: firstShortJd.detail,
+          finalUrl: firstShortJd.finalUrl || tabUrl,
+          externalJob: firstShortJd
+        });
+        return;
+      }
+      await delayMs(900);
+    }
+
+    if (firstShortJd) {
+      await finishExternalCheck(checkId, {
+        status: 'verified',
+        reason: 'ok',
+        detail: firstShortJd.detail,
+        finalUrl: firstShortJd.finalUrl || '',
+        externalJob: firstShortJd
+      });
+    } else {
+      await finishExternalCheck(checkId, {
+        status: 'failed',
+        reason: blockerStatus || 'timeout',
+        detail: blockerStatus ? `${blockerStatus} persisted` : 'Timed out waiting for external job description'
+      });
+    }
+  } catch (err) {
+    await finishExternalCheck(checkId, {
+      status: 'failed',
+      reason: 'error',
+      detail: err?.message || 'Verification error'
+    });
+  } finally {
+    activeExternalVerifications.delete(checkId);
+  }
+}
+
+async function handleStartExternalJobCheck(job, targetUrl, sender) {
+  const sourceTabId = sender?.tab?.id || null;
+  const checkId = `ext_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
+  // Clean up any stale previous external check tab first
+  let prevTabToClose = null;
+  await enqueueStorageOp(async () => {
+    const prevData = await chrome.storage.local.get(['pendingExternalCheck']);
+    if (prevData.pendingExternalCheck?.tabId && prevData.pendingExternalCheck.tabId !== sourceTabId) {
+      prevTabToClose = prevData.pendingExternalCheck.tabId;
+    }
+    const pendingExternalCheck = {
+      id: checkId,
+      job: { ...job },
+      targetUrl: targetUrl || '',
+      sourceTabId,
+      tabId: null,
+      status: 'pending',
+      reason: null,
+      detail: null,
+      finalUrl: '',
+      externalJob: null,
+      createdAt: Date.now(),
+      lastActivityAt: Date.now(),
+      completedAt: null
+    };
+    await chrome.storage.local.set({ pendingExternalCheck });
+  });
+
+  if (prevTabToClose) {
+    await closeExternalCheckTab(prevTabToClose, sourceTabId);
+  }
+
+  if (targetUrl && /^https?:\/\//i.test(targetUrl)) {
+    try {
+      const createOpts = { url: targetUrl, active: true };
+      if (sourceTabId) createOpts.openerTabId = sourceTabId;
+      const newTab = await chrome.tabs.create(createOpts);
+      await enqueueStorageOp(async () => {
+        const data = await chrome.storage.local.get(['pendingExternalCheck']);
+        if (data.pendingExternalCheck && data.pendingExternalCheck.id === checkId && data.pendingExternalCheck.status === 'pending') {
+          data.pendingExternalCheck.tabId = newTab.id;
+          data.pendingExternalCheck.status = 'checking';
+          data.pendingExternalCheck.lastActivityAt = Date.now();
+          await chrome.storage.local.set({ pendingExternalCheck: data.pendingExternalCheck });
+        }
+      });
+      runExternalJobVerification(checkId).catch(() => {});
+      return { success: true, checkId, tabId: newTab.id };
+    } catch (err) {
+      await finishExternalCheck(checkId, { status: 'failed', reason: 'tab_create_failed', detail: err?.message || 'Failed to open external tab' });
+      return { success: false, checkId, error: err?.message || 'Failed to open external tab' };
+    }
+  }
+
+  // No direct URL (e.g. button triggering window.open); caller may click and chrome.tabs.onCreated attaches tabId
+  runExternalJobVerification(checkId).catch(() => {});
+  return { success: true, checkId, tabId: null, awaitingTab: true };
+}
+
+function handleGetExternalCheckStatus(checkId) {
+  return enqueueStorageOp(async () => {
+    const data = await chrome.storage.local.get(['pendingExternalCheck']);
+    const pending = data.pendingExternalCheck;
+    if (!pending || (checkId && pending.id !== checkId)) {
+      return { status: 'failed', reason: 'missing', detail: 'External check record missing' };
+    }
+    return {
+      status: pending.status,
+      reason: pending.reason,
+      detail: pending.detail,
+      finalUrl: pending.finalUrl,
+      externalJob: pending.externalJob,
+      tabId: pending.tabId
+    };
+  });
+}
+
+async function handleCancelExternalCheck(checkId) {
+  let tabToClose = null;
+  let sourceTabId = null;
+  await enqueueStorageOp(async () => {
+    const data = await chrome.storage.local.get(['pendingExternalCheck']);
+    const pending = data.pendingExternalCheck;
+    if (!pending || (checkId && pending.id !== checkId)) return;
+    if (pending.status === 'verified' || pending.status === 'expired' || pending.status === 'failed' || pending.status === 'cancelled') return;
+    tabToClose = pending.tabId || null;
+    sourceTabId = pending.sourceTabId || null;
+    pending.status = 'cancelled';
+    pending.reason = 'halted';
+    pending.completedAt = Date.now();
+    await chrome.storage.local.set({ pendingExternalCheck: pending });
+  });
+  if (tabToClose && tabToClose !== sourceTabId) {
+    await closeExternalCheckTab(tabToClose, sourceTabId);
+  }
+  return { ok: true };
+}
+
 // Track crawler-spawned application tabs (e.g., smartapply.indeed.com opening in target="_blank")
 if (chrome.tabs) {
   chrome.tabs.onCreated.addListener((tab) => {
     enqueueStorageOp(async () => {
-      const data = await chrome.storage.local.get(['pendingApply']);
+      const data = await chrome.storage.local.get(['pendingExternalCheck', 'pendingApply']);
+
+      // Attach popup-spawned external verification tab when button had no href
+      const ext = data.pendingExternalCheck;
+      if (ext && ext.status === 'pending' && !ext.tabId && (Date.now() - ext.createdAt) <= 10000) {
+        if (ext.sourceTabId && tab.openerTabId === ext.sourceTabId) {
+          ext.tabId = tab.id;
+          ext.status = 'checking';
+          ext.lastActivityAt = Date.now();
+          await chrome.storage.local.set({ pendingExternalCheck: ext });
+          runExternalJobVerification(ext.id).catch(() => {});
+          return;
+        }
+      }
+
       const pending = data.pendingApply;
       if (!pending || pending.status !== 'pending' || pending.applyTabId) return;
       if ((Date.now() - pending.createdAt) > 20000) return;
@@ -1022,7 +1946,15 @@ if (chrome.tabs) {
 
   chrome.tabs.onRemoved.addListener((tabId) => {
     enqueueStorageOp(async () => {
-      const data = await chrome.storage.local.get(['pendingApply']);
+      const data = await chrome.storage.local.get(['pendingApply', 'pendingExternalCheck']);
+      const ext = data.pendingExternalCheck;
+      if (ext && ext.tabId === tabId && (ext.status === 'pending' || ext.status === 'checking')) {
+        ext.status = 'failed';
+        ext.reason = 'tab_closed';
+        ext.detail = 'External tab closed before verification finished';
+        ext.completedAt = Date.now();
+        await chrome.storage.local.set({ pendingExternalCheck: ext });
+      }
       const pending = data.pendingApply;
       if (!pending || pending.applyTabId !== tabId) return;
       if (pending.status === 'pending' || pending.status === 'in_progress' || pending.status === 'auth_required') {
@@ -1060,7 +1992,7 @@ chrome.runtime.onInstalled.addListener(() => {
             savedJobs: [],
             appliedJobs: [],
             sessionLogs: [],
-            autoApplySession: { isRunning: false, stats: { scanned: 0, applied: 0, saved: 0, skipped: 0 }, skipReasons: { blacklist: 0, location: 0, salary: 0, experience: 0, senior: 0, company: 0, easy_apply: 0, unrecognized: 0 } },
+            autoApplySession: { isRunning: false, stats: { scanned: 0, applied: 0, saved: 0, skipped: 0 }, skipReasons: createEmptySkipReasons() },
             analyticsHistory: {},
             sessionHistory: []
           }, () => {
@@ -1071,3 +2003,18 @@ chrome.runtime.onInstalled.addListener(() => {
     }
   });
 });
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = {
+    isExternalRedirectUrl,
+    isNonScriptableUrl,
+    isIndeedApplyOnlyUrl,
+    createEmptySkipReasons,
+    extractExternalJobPage,
+    mergeExternalFrameResults,
+    handleStartExternalJobCheck,
+    handleGetExternalCheckStatus,
+    handleCancelExternalCheck,
+    runExternalJobVerification
+  };
+}

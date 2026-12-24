@@ -8,6 +8,7 @@ This document serves as the permanent chronological reference for all updates, f
 
 | Version | Date & Timestamp | Type | Key Highlights |
 |---|---|---|---|
+| **`v1.3.0`** | 2026-12-24 14:30 IST | **External Website JD Verification & Filter/Blacklist Overhaul** | Opens external "Apply on company site" links in a managed verification tab, extracts job descriptions across JSON-LD `JobPosting`, major ATS selectors, and embedded iframes (with expired/CAPTCHA/login/generic-careers detection), runs the unified filter suite against the external JD before saving, adds `verifyExternalJobs` & `unverifiedExternalAction` settings + `external_unverified` drop-off tracking, adds LPA/k salary parsing and negated-remote/foreign-country location guards, fixes all 5 blacklist bugs (empty `""` respected, non-word tokens `c++`/`c#`/`.net`, hyphen/plural/variant matching, negation & incidental JD suppression, and live mid-session rule edits). |
 | **`v1.2.4`** | 2026-12-24 10:55 IST | **Job Description Sync & Experience Parser Fix** | Fixed stale right-side pane reads (removed document-wide `data-jk` lookup matching left-side cards, removed 800ms early stale fallback, added pane `jk`/URL `vjk`/title/company verification, iframe support, retry click, and same-origin `/viewjob` fallback without saving unverified jobs); overhauled experience parser to scan all mentions across full structured details + description, pick the strictest required minimum, avoid early `fresher`/`intern`/`trainee` bypasses, support real Indeed phrasings (`Total work: 3 years (Required)`, `3+ yrs exp`, `3+ years of proven/work/hands-on/industry experience`, `year(s)`, `more than 2 years`, `> 2 yrs`, `min 3 yrs`, `Years of experience: 3+`, worded numbers), exclude company history/age/bond/education false positives, and fix `Sr.`/`Jr.` regex word-boundary bug. |
 | **`v1.2.3`** | 2026-12-08 20:52 IST | **Atomic Scanned Accounting & Instant Halt Fix** | Eliminated `Scanned != Applied + Saved + Skipped` drift and post-Stop card evaluation: removed premature `scanned: 1` at card start and made `scanned: 1` atomic with each job's final outcome (`applied`, `saved`, or `skipped`) in `background.js` & `applier.js`; added halt checks inside/after `waitForJobDetails` and `executeIndeedApplication` so Stop halts immediately without inspecting extra cards or saving `Incomplete: halted`; prevented concurrent `runCrawlLoop` startup; added `senior` to drop-off analytics and `0`-safe parsing in `popup.js`. |
 | **`v1.2.2`** | 2026-12-08 20:40 IST | **Applied Job Counting & SmartApply Cross-Tab Tracking Fix** | Fixed applied jobs not incrementing: tracked `smartapply.indeed.com` `target="_blank"` new-tab flows via `pendingApply` & `chrome.tabs` lifecycle listeners; added submission/confirmation detection & `JOB_APPLIED` reporting in `form-filler.js` (covering auto-apply, manual submits, and `/post-apply` pages); prevented `applier.js` / `CHECK_CRAWLER_TAB` from crawling or stealing `session.tabId` on `smartapply.indeed.com`/`secure.indeed.com`; unmasked child iframe messaging; serialized storage updates with an async queue to eliminate stat overwrites. |
@@ -43,6 +44,26 @@ This document serves as the permanent chronological reference for all updates, f
 ---
 
 ## 🔍 Detailed Version Records
+
+### `v1.3.0` — External Website JD Verification & Filter/Blacklist Overhaul
+- **Date**: December 24, 2026 (14:30 IST)
+- **Files Modified**: `manifest.json`, `data/default_profile.json`, `scripts/background.js`, `scripts/applier.js`, `popup/popup.html`, `popup/popup.js`, `CHANGELOG.md`.
+- **What Was Added / Updated:**
+  1. **🌐 External Company Site Verification Before Saving**:
+     - Added `"scripting"` permission and `http://*/*` / `https://*/*` host permissions in `manifest.json` so the service worker can inject a self-contained extractor (`extractExternalJobPage`) only into crawler-opened external verification tabs (no persistent content script on normal browsing).
+     - Tracks external verification under a dedicated `pendingExternalCheck` storage key (isolated from `pendingApply`), guards `CHECK_CRAWLER_TAB` against adopting external check or `/rc/clk` redirect tabs, supports `allFrames: true` (for embedded Greenhouse/Lever/iCIMS iframes) + JSON-LD `JobPosting` (including `TELECOMMUTE`, `baseSalary`, `monthsOfExperience`, `validThrough`) + major ATS DOM selectors, detects expired/closed jobs, CAPTCHA/Cloudflare walls, login walls, and generic careers listing pages, closes the verification tab automatically on completion/stop/halt, and refocuses the Indeed tab.
+     - Saves external jobs only after passing the unified `evaluateJobFilters` check against the external job description, saving the resolved final URL (`indeedUrl` and `externalVerified: true` preserved).
+     - Defers `unlistedExpAction: "skip"` until after reading the external JD for company-site jobs, and keeps expired jobs always skipped.
+  2. **⚙️ Settings & Rules Updates**:
+     - Added `verifyExternalJobs` (default `true`) and `unverifiedExternalAction` (default `'skip'`, or `'save'` for manual review when login/CAPTCHA/timeout blocks reading) to `data/default_profile.json`, `popup/popup.html`, and `popup/popup.js`, with live dimming when `easyApplyOnly` is active.
+     - Updated hints/labels in `Rules & Filters` to reflect external JD checks, added `external_unverified` (`🌐 External Site Unverified / Closed`) to drop-off analytics, and styled verified saved jobs with a green badge.
+     - Added `UPDATE_SESSION_SETTINGS` in `background.js` and live session/profile refreshing per card in `runCrawlLoop` so mid-session rule edits apply immediately.
+  3. **🚫 Negative Keywords / Blacklist, Salary & Location Fixes**:
+     - Fixed empty `blacklistKeywords: ""` falling back to hardcoded defaults via `||` in both `applier.js` and `popup.js`.
+     - Replaced `\b` boundaries with smart lookbehind/lookahead boundaries supporting non-word tokens (`c++`, `c++17`, `c#`, `.net`, `asp.net`, `vb.net`).
+     - Added hyphenated/plural/unicode-dash/variant matching (`night-shift`, `night shifts`, `telecalling`, `tele-caller`, `interns`/`internship`, `faculties`, `cold-calling`, `part-time`).
+     - Added clause-scoped negation suppression (`no night shift`, `non-bpo`, `without telecalling`, `no night shifts or weekend work`, `night shift: no`, etc.) with `not only`/`not just` guards, plus description-only suppression for incidental mentions (`mentor interns`, `prior internship experience`, `unpaid leave`, `faculty of engineering`).
+     - Enhanced `parseMonthlySalary` for LPA/lakhs and `k` notation; guarded `matchesTargetLocation` against negated remote (`not remote`, `no work from home`) and foreign countries when targeting `India`.
 
 ### `v1.2.4` — Job Description Sync & Experience Parser Fix
 - **Date**: December 24, 2026 (10:55 IST)

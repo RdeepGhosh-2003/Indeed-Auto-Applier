@@ -162,23 +162,32 @@
     }
   }
 
-  // Parse salary string to { minMonthly, maxMonthly } INR
+  // Parse salary string to { minMonthly, maxMonthly } INR (supports monthly, yearly, LPA/lakhs, and k notation)
   function parseMonthlySalary(salaryStr) {
     if (!salaryStr) return null;
-    const lower = salaryStr.toLowerCase().replace(/,/g, '');
+    const lower = normalizeJobText(salaryStr).toLowerCase().replace(/,/g, '');
 
-    if (lower.includes('₹') || lower.includes('inr') || lower.includes('rs')) {
-      const nums = lower.match(/\d+/g);
-      if (!nums || nums.length === 0) return null;
-
-      const parsedVals = nums.map(n => parseInt(n, 10)).filter(n => !isNaN(n) && n > 100);
-      if (parsedVals.length === 0) return null;
+    if (lower.includes('₹') || lower.includes('inr') || /\brs\.?\b/.test(lower) || /\blpa\b/.test(lower) || /\blakhs?\b/.test(lower) || /\blacs?\b/.test(lower)) {
+      const lpaVals = [];
+      const lpaRe = /(\d+(?:\.\d+)?)\s*(?:(?:-|to|~)\s*(\d+(?:\.\d+)?))?\s*(?:lpa|lakhs?(?:\s*p\.?a\.?|\s*per\s*(?:annum|year))?|lacs?(?:\s*p\.?a\.?|\s*per\s*(?:annum|year))?)\b/gi;
+      let lm;
+      while ((lm = lpaRe.exec(lower)) !== null) {
+        const a = parseFloat(lm[1]);
+        if (Number.isFinite(a) && a > 0 && a < 500) lpaVals.push(Math.round((a * 100000) / 12));
+        if (lm[2]) {
+          const b = parseFloat(lm[2]);
+          if (Number.isFinite(b) && b > 0 && b < 500) lpaVals.push(Math.round((b * 100000) / 12));
+        }
+      }
+      if (lpaVals.length > 0) {
+        return { minMonthly: Math.min(...lpaVals), maxMonthly: Math.max(...lpaVals) };
+      }
 
       const toMonthly = (val) => {
         if (lower.includes('year') || lower.includes('lpa') || lower.includes('annum') || val > 80000) {
           return Math.round(val / 12);
         }
-        if (lower.includes('month') || lower.includes('pm') || lower.includes('per month')) {
+        if (lower.includes('month') || /\bpm\b/.test(lower) || lower.includes('per month') || /\/\s*mo\b/.test(lower)) {
           return val;
         }
         if (lower.includes('day')) {
@@ -196,6 +205,23 @@
         return val;
       };
 
+      const kVals = [];
+      const kRe = /(\d+(?:\.\d+)?)\s*k\b/gi;
+      let km;
+      while ((km = kRe.exec(lower)) !== null) {
+        const val = parseFloat(km[1]) * 1000;
+        if (Number.isFinite(val) && val > 100) kVals.push(toMonthly(val));
+      }
+      if (kVals.length > 0) {
+        return { minMonthly: Math.min(...kVals), maxMonthly: Math.max(...kVals) };
+      }
+
+      const nums = lower.match(/\d+/g);
+      if (!nums || nums.length === 0) return null;
+
+      const parsedVals = nums.map(n => parseInt(n, 10)).filter(n => !isNaN(n) && n > 100);
+      if (parsedVals.length === 0) return null;
+
       const monthlyVals = parsedVals.map(toMonthly);
       const minMonthly = Math.min(...monthlyVals);
       const maxMonthly = Math.max(...monthlyVals);
@@ -204,6 +230,326 @@
     }
 
     return null;
+  }
+
+  const DEFAULT_BLACKLIST_KEYWORDS = 'intern, unpaid, bpo, telecaller, faculty, teaching, night shift';
+
+  function escapeRegex(str) {
+    return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  function buildBlacklistRegex(rawToken) {
+    const token = normalizeJobText(rawToken).toLowerCase().trim();
+    if (!token) return null;
+
+    let corePattern = '';
+    if (token === 'intern' || token === 'interns' || token === 'internship' || token === 'internships') {
+      corePattern = 'intern(?:s|ships?)?';
+    } else if (/^tele[\s-]?call(?:er|ers|ing)$/.test(token)) {
+      corePattern = 'tele[\\s-]?call(?:er|ers|ing)';
+    } else if (token === 'faculty' || token === 'faculties') {
+      corePattern = 'facult(?:y|ies)';
+    } else if (/^cold[\s-]+call(?:er|ers|ing|s)?$/.test(token)) {
+      corePattern = 'cold[\\s-]+call(?:er|ers|ing|s)?';
+    } else if (/^night[\s-]+shifts?$/.test(token)) {
+      corePattern = 'night[\\s-]+shifts?';
+    } else if (/^(?:rotational|rotating)[\s-]+shifts?$/.test(token)) {
+      corePattern = '(?:rotational|rotating)[\\s-]+shifts?';
+    } else if (token === 'bpo' || token === 'bpos') {
+      corePattern = 'bpos?';
+    } else {
+      const parts = token.split(/[\s-]+/).filter(Boolean);
+      const expandedParts = parts.map((part, idx) => {
+        if (idx === parts.length - 1 && /^[a-z]{4,}$/.test(part)) {
+          if (/[^aeiou]y$/.test(part)) return `${escapeRegex(part.slice(0, -1))}(?:y|ies)`;
+          if (/(?:ch|sh|x|z)$/.test(part)) return `${escapeRegex(part)}(?:es)?`;
+          if (!part.endsWith('s')) return `${escapeRegex(part)}s?`;
+        }
+        return escapeRegex(part);
+      });
+      corePattern = expandedParts.join('[\\s-]+');
+    }
+
+    const startsWithDot = token.startsWith('.');
+    const endsWithPlusOrHash = /[+#]$/.test(token);
+    const leftBoundary = startsWithDot
+      ? '(?:(?<![a-z0-9_])|(?<=\\basp)|(?<=\\bvb)|(?<=\\bado))'
+      : '(?<![a-z0-9_])';
+    const rightBoundary = endsWithPlusOrHash ? '(?![a-z_+#])' : '(?![a-z0-9_])';
+
+    return new RegExp(`${leftBoundary}${corePattern}${rightBoundary}`, 'gi');
+  }
+
+  function isSuppressedBlacklistOccurrence(text, start, end, token, isTitle) {
+    const { clauseStart, clauseEnd } = getClauseBounds(text, start, end);
+    const before = text.slice(Math.max(clauseStart, start - 65), start);
+    const after = text.slice(end, Math.min(clauseEnd, end + 50));
+
+    // Guard against "not only / not just / not merely" which is affirmative
+    const isNotOnly = /\bnot\s+(?:only|just|merely)\s+(?:(?:a|an|the)\s+)?$/i.test(before);
+    if (!isNotOnly) {
+      // Explicit prefix negation ("non-bpo", "non bpo", "no night shift", "not an internship", "without telecalling")
+      if (/(?:^|[\s,(/])non[\s-]+$/i.test(before)) return true;
+      if (/\b(?:no|not|without|never|zero|excluding|excludes?|free\s+(?:of|from))\s+(?:(?:a|an|any|mandatory|compulsory|strict|fixed|regular|rotational|rotating|late|overnight|prior|previous|past)\s+)*$/i.test(before)) {
+        return true;
+      }
+      // Tight negated coordination ("no night shift or weekend", "no bpo/telecalling")
+      if (/\b(?:no|without|never)\s+(?:any\s+)?[a-z-]+(?:\s+(?:shift|shifts|work|role|roles|calling|sales))?\s*(?:\/|,|\bor\b|\bnor\b)\s*$/i.test(before)) {
+        return true;
+      }
+      // Suffix negation ("night shift: no", "night shift not required", "night shift: N/A")
+      if (/^\s*(?:[:\-]\s*(?:no|none|n\/a|not\s+applicable|not\s+required|false)\b|(?:is|are|will\s+be)?\s*not\s+(?:required|needed|mandatory|applicable|available|offered|involved|expected|allowed|permitted|eligible)\b)/i.test(after)) {
+        return true;
+      }
+    }
+
+    // Incidental / mentoring / HR-benefits mentions apply ONLY to description, never title
+    if (!isTitle) {
+      if (token === 'intern' || token === 'interns' || token === 'internship' || token === 'internships') {
+        if (/\b(?:mentor|mentoring|mentors|supervise|supervising|supervises|manage|managing|manages|train|training|trains|guide|guiding|guides|coach|coaching|lead|leading|oversee|overseeing|work(?:ing)?\s+with|collaborat(?:e|ing)\s+with|coordinate\s+with|onboarding|review(?:ing)?|evaluate|evaluating|prior|previous|past|former|completed)\b(?:\s+(?:a|an|the|our|your|junior|new|summer|winter|team\s+of|group\s+of|\d+))*\s*$/i.test(before)) {
+          return true;
+        }
+        if (/^\s*experience\s+(?:is\s+a\s+plus|preferred|counts?|considered|accepted|valued|bonus)\b/i.test(after)) {
+          return true;
+        }
+      }
+      if (token === 'unpaid') {
+        if (/^\s*(?:leave|leaves|time\s+off|vacation|holidays?|pto|medical\s+leave|sick\s+leave|parental\s+leave|maternity\s+leave|paternity\s+leave|absence|breaks?)\b/i.test(after)) {
+          return true;
+        }
+      }
+      if (token === 'faculty' || token === 'faculties') {
+        if (/^\s*of\s+(?:engineering|science|arts|commerce|management|computer|technology|medicine|law|education|studies)\b/i.test(after)) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  function findBlacklistMatch(title, description, settings) {
+    const hasCustomBlacklist = settings && settings.blacklistKeywords !== undefined && settings.blacklistKeywords !== null;
+    const blacklistStr = hasCustomBlacklist ? String(settings.blacklistKeywords) : DEFAULT_BLACKLIST_KEYWORDS;
+    const blacklistTokens = blacklistStr
+      .split(/[,|\n]/)
+      .map(t => normalizeJobText(t).toLowerCase().trim())
+      .filter(t => t.length > 1);
+
+    if (blacklistTokens.length === 0) return null;
+
+    const normTitle = normalizeJobText(title || '').toLowerCase();
+    const normDesc = normalizeJobText(description || '').toLowerCase();
+
+    const scanSegment = (text, regex, token, isTitle) => {
+      if (!text) return false;
+      regex.lastIndex = 0;
+      let m;
+      while ((m = regex.exec(text)) !== null) {
+        if (m[0].length === 0) {
+          regex.lastIndex++;
+          continue;
+        }
+        if (!isSuppressedBlacklistOccurrence(text, m.index, m.index + m[0].length, token, isTitle)) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    for (const token of blacklistTokens) {
+      const regex = buildBlacklistRegex(token);
+      if (!regex) continue;
+      if (scanSegment(normTitle, regex, token, true) || scanSegment(normDesc, regex, token, false)) {
+        return token;
+      }
+    }
+
+    return null;
+  }
+
+  function hasNonNegatedRemoteMention(text) {
+    if (!text) return false;
+    const norm = normalizeJobText(text).toLowerCase();
+    const re = /\b(?:remote|work[\s-]+from[\s-]+home|wfh)\b/gi;
+    let m;
+    while ((m = re.exec(norm)) !== null) {
+      const { clauseStart, clauseEnd } = getClauseBounds(norm, m.index, m.index + m[0].length);
+      const before = norm.slice(Math.max(clauseStart, m.index - 35), m.index);
+      const after = norm.slice(m.index + m[0].length, Math.min(clauseEnd, m.index + m[0].length + 30));
+      if (/\b(?:no|not|non|never|without)[\s-]+(?:a[\s-]+|an[\s-]+|any[\s-]+)?$/i.test(before)) continue;
+      if (/^\s*(?:is|are)?\s*not\s+(?:available|allowed|offered|permitted|possible|applicable)\b/i.test(after)) continue;
+      return true;
+    }
+    return false;
+  }
+
+  function matchesTargetLocation(location, targetLocation, fullText) {
+    const locLower = normalizeJobText(location || '').toLowerCase();
+    const rawTarget = normalizeJobText(targetLocation || '').toLowerCase().trim();
+    const targetTokens = rawTarget.split(/[,|]/).map(t => t.trim()).filter(t => t.length > 2);
+    const isRemote = hasNonNegatedRemoteMention(locLower) || hasNonNegatedRemoteMention(fullText || '');
+
+    if (isRemote) return true;
+    if (targetTokens.length === 0) return true;
+
+    if (targetTokens.includes('india') || rawTarget === 'india' || rawTarget === 'all india') {
+      const foreignOnlyRe = /\b(?:united\s+states|u\.?s\.?a\.?|united\s+kingdom|u\.?k\.?|canada|australia|germany|singapore|dubai|uae|united\s+arab\s+emirates|ireland|netherlands|france|poland|philippines)\b/i;
+      if (foreignOnlyRe.test(locLower) && !/\bindia\b/i.test(locLower)) {
+        return false;
+      }
+      return true;
+    }
+
+    return targetTokens.some(t => {
+      if (t === 'bangalore' || t === 'bengaluru') {
+        return locLower.includes('bangalore') || locLower.includes('bengaluru');
+      }
+      if (t === 'delhi' || t === 'ncr' || t === 'gurgaon' || t === 'gurugram' || t === 'noida') {
+        return locLower.includes('delhi') || locLower.includes('ncr') || locLower.includes('gurgaon') || locLower.includes('gurugram') || locLower.includes('noida');
+      }
+      return locLower.includes(t);
+    });
+  }
+
+  // Unified filter evaluation for both Indeed job details and external website job descriptions
+  function evaluateJobFilters(ctx, settings = {}) {
+    const title = ctx.title || '';
+    const externalTitle = ctx.externalTitle || '';
+    const company = ctx.company || '';
+    const externalCompany = ctx.externalCompany || '';
+    const location = ctx.location || '';
+    const externalLocation = ctx.externalLocation || '';
+    const salaryText = ctx.salary || '';
+    const externalSalary = ctx.externalSalary || '';
+    const description = ctx.description || '';
+    const externalDescription = ctx.externalDescription || '';
+    const isExternalPhase = ctx.phase === 'external';
+
+    const combinedTitle = [title, externalTitle].filter(Boolean).join('\n');
+    const combinedDesc = isExternalPhase
+      ? [externalDescription, description].filter(Boolean).join('\n')
+      : description;
+
+    // 0. Blocked Companies / Agency Check
+    const blockedCompaniesStr = settings?.blockedCompanies || '';
+    if (blockedCompaniesStr) {
+      const blockedTokens = blockedCompaniesStr.toLowerCase().split(/[,|\n]/).map(t => t.trim()).filter(t => t.length > 1);
+      const companiesToCheck = [company, externalCompany].filter(Boolean).map(c => c.toLowerCase());
+      for (const compLower of companiesToCheck) {
+        const matchedBlocked = blockedTokens.find(token => compLower.includes(token));
+        if (matchedBlocked) {
+          return {
+            passed: false,
+            reason: 'company',
+            returnStatus: 'skipped_company',
+            message: `"${title}" at "${externalCompany || company}" matches blocked company filter ("${matchedBlocked}").`
+          };
+        }
+      }
+    }
+
+    // 0.1 Blacklist / Negative Keywords Check
+    const matchedBlacklist = findBlacklistMatch(combinedTitle, combinedDesc, settings);
+    if (matchedBlacklist) {
+      return {
+        passed: false,
+        reason: 'blacklist',
+        returnStatus: 'skipped_blacklist',
+        message: `"${title}" matches blacklist keyword "${matchedBlacklist}".`
+      };
+    }
+
+    // 0.2 Strict Location Filter (Target City + Remote Only)
+    if (settings?.strictLocation !== false) {
+      const targetLoc = settings?.targetLocation || '';
+      if (isExternalPhase) {
+        if (externalLocation && !matchesTargetLocation(externalLocation, targetLoc, `${externalLocation}\n${externalDescription}`)) {
+          return {
+            passed: false,
+            reason: 'location',
+            returnStatus: 'skipped_location',
+            message: `"${title}" external site location "${externalLocation}" is outside target location and not Remote.`
+          };
+        }
+      } else if (!matchesTargetLocation(location, targetLoc, `${location}\n${title}\n${description}`)) {
+        return {
+          passed: false,
+          reason: 'location',
+          returnStatus: 'skipped_location',
+          message: `"${title}" at "${location}" is outside target location and not Remote.`
+        };
+      }
+    }
+
+    // 1. Salary Check: only skip if upper limit is below our floor
+    const rawSalaryFloor = Number(settings?.minMonthlySalary);
+    const minSalaryFloor = (settings?.minMonthlySalary !== undefined && settings?.minMonthlySalary !== null && settings?.minMonthlySalary !== '' && Number.isFinite(rawSalaryFloor))
+      ? rawSalaryFloor
+      : 25000;
+    const sal = parseMonthlySalary(isExternalPhase && externalSalary ? externalSalary : salaryText);
+    if (sal && sal.maxMonthly < minSalaryFloor) {
+      return {
+        passed: false,
+        reason: 'salary',
+        returnStatus: 'skipped_salary',
+        message: `"${title}" salary range (₹${sal.minMonthly.toLocaleString()} - ₹${sal.maxMonthly.toLocaleString()}/mo) below ₹${minSalaryFloor.toLocaleString()} floor.`
+      };
+    }
+
+    // 2. Experience Check
+    const rawUserExp = Number(settings?.userYearsExp);
+    const userExp = (settings?.userYearsExp !== undefined && settings?.userYearsExp !== null && settings?.userYearsExp !== '' && Number.isFinite(rawUserExp))
+      ? rawUserExp
+      : 1;
+    const expInfo = extractExperienceInfo(combinedTitle, combinedDesc);
+    const reqExp = expInfo.minYears;
+
+    if (exceedsExperienceLimit(expInfo, userExp)) {
+      if (expInfo.source === 'senior_title') {
+        return {
+          passed: false,
+          reason: 'senior',
+          returnStatus: 'skipped_senior',
+          expInfo,
+          message: `"${expInfo.raw || (externalTitle && isSeniorRoleTitle(externalTitle) ? externalTitle : title)}" is a senior/managerial role.`
+        };
+      }
+      const qualifier = expInfo.preferredOnly ? ' (preferred)' : '';
+      const snippet = expInfo.raw ? `"${expInfo.raw}"` : `${reqExp}+ years`;
+      return {
+        passed: false,
+        reason: 'experience',
+        returnStatus: 'skipped_experience',
+        expInfo,
+        message: `"${title}" requires ${snippet}${qualifier} (Your profile: ${userExp} yr).`
+      };
+    }
+
+    // On Indeed phase for external company sites, defer unlisted-exp skip until AFTER checking the external JD if verification is enabled
+    const deferUnlistedSkip = !isExternalPhase && ctx.deferUnlistedExpSkip === true;
+    if (!deferUnlistedSkip && reqExp === null && settings?.unlistedExpAction === 'skip') {
+      return {
+        passed: false,
+        reason: 'experience',
+        returnStatus: 'skipped_unlisted_exp',
+        expInfo,
+        message: `"${title}" has no experience requirement listed (Policy: Skip).`
+      };
+    }
+
+    // 3. Seniority Check
+    if (isSeniorRoleTitle(title) || (externalTitle && isSeniorRoleTitle(externalTitle))) {
+      return {
+        passed: false,
+        reason: 'senior',
+        returnStatus: 'skipped_senior',
+        expInfo,
+        message: `"${externalTitle && isSeniorRoleTitle(externalTitle) ? externalTitle : title}" is a senior/managerial role.`
+      };
+    }
+
+    return { passed: true, expInfo };
   }
 
   // Normalize whitespace, unicode dashes, quotes, and comparison symbols in job text
@@ -828,7 +1174,7 @@
     )).find(isVisible);
 
     if (companySiteSelector) {
-      const url = companySiteSelector.href || window.location.href;
+      const url = companySiteSelector.href || companySiteSelector.getAttribute?.('href') || '';
       return { type: 'company_site', element: companySiteSelector, url };
     }
 
@@ -842,7 +1188,7 @@
     });
 
     if (companyByText) {
-      const url = companyByText.closest('a')?.href || companyByText.querySelector('a')?.href || companyByText.href || companyByText.getAttribute('href') || window.location.href;
+      const url = companyByText.closest('a')?.href || companyByText.querySelector('a')?.href || companyByText.href || companyByText.getAttribute('href') || '';
       return { type: 'company_site', element: companyByText, url };
     }
 
@@ -1174,6 +1520,61 @@
     return { success: false, reason: 'max_steps_exceeded' };
   }
 
+  // Open external company website link in a managed tab, extract its job description, and wait for completion
+  async function verifyExternalJobFlow(job, applyInfo) {
+    const rawTarget = applyInfo?.url || '';
+    const isValidTarget = /^https?:\/\//i.test(rawTarget) && rawTarget !== window.location.href;
+    const targetUrl = isValidTarget ? rawTarget : '';
+
+    const startRes = await sendMessageAsync({
+      action: 'VERIFY_EXTERNAL_JOB_START',
+      job,
+      targetUrl
+    }, 8000);
+
+    if (!startRes || !startRes.checkId) {
+      return { status: 'failed', reason: 'error', detail: 'Could not start external site verification' };
+    }
+
+    if (!startRes.success && !startRes.awaitingTab) {
+      return { status: 'failed', reason: 'tab_create_failed', detail: startRes.error || 'Failed to open external tab' };
+    }
+
+    // Fallback when button has no href (only click buttons or target="_blank" links so we never leave the search tab)
+    if (startRes.awaitingTab && applyInfo?.element) {
+      const tag = (applyInfo.element.tagName || '').toUpperCase();
+      const targetAttr = (applyInfo.element.getAttribute?.('target') || '').toLowerCase();
+      if (tag === 'BUTTON' || targetAttr === '_blank' || !applyInfo.element.getAttribute?.('href')) {
+        triggerClick(applyInfo.element);
+      } else {
+        await sendMessageAsync({ action: 'CANCEL_EXTERNAL_CHECK', checkId: startRes.checkId }, 2000);
+        return { status: 'failed', reason: 'no_external_url', detail: 'No external link URL found' };
+      }
+    }
+
+    const startWait = Date.now();
+    const maxWaitMs = 30000;
+    while (Date.now() - startWait < maxWaitMs) {
+      if (isHalted) {
+        await sendMessageAsync({ action: 'CANCEL_EXTERNAL_CHECK', checkId: startRes.checkId }, 2000);
+        return { status: 'cancelled', reason: 'halted' };
+      }
+      await sleep(650);
+      if (isHalted) {
+        await sendMessageAsync({ action: 'CANCEL_EXTERNAL_CHECK', checkId: startRes.checkId }, 2000);
+        return { status: 'cancelled', reason: 'halted' };
+      }
+      const st = await sendMessageAsync({ action: 'GET_EXTERNAL_CHECK_STATUS', checkId: startRes.checkId }, 3000);
+      if (!st) continue;
+      if (st.status === 'verified' || st.status === 'expired' || st.status === 'failed' || st.status === 'cancelled') {
+        return st;
+      }
+    }
+
+    await sendMessageAsync({ action: 'CANCEL_EXTERNAL_CHECK', checkId: startRes.checkId }, 2000);
+    return { status: 'failed', reason: 'timeout', detail: 'Timed out waiting for external site check' };
+  }
+
   // Process a single job card (always emits scanned: 1 atomically with its outcome)
   async function processJobCard(card, profile, settings, outcomeTracker = { recorded: false }) {
     if (isHalted) return 'halted';
@@ -1240,146 +1641,24 @@
 
     log(`🔍 Inspecting: "${jobTitle}" at "${company}" (${location})${isFetchedDetails ? ' [via /viewjob]' : ''}`, 'info');
 
-    // 0. Blocked Companies / Agency Check
-    const blockedCompaniesStr = settings?.blockedCompanies || '';
-    if (blockedCompaniesStr) {
-      const blockedTokens = blockedCompaniesStr.toLowerCase().split(/[,|]/).map(t => t.trim()).filter(t => t.length > 1);
-      const compLower = company.toLowerCase();
-      const matchedBlocked = blockedTokens.find(token => compLower.includes(token));
-      if (matchedBlocked) {
-        log(`⏭️ Skipped: "${jobTitle}" at "${company}" matches blocked company filter ("${matchedBlocked}").`, 'info');
-        await recordSkip('company');
-        card.style.border = originalBorder;
-        return 'skipped_company';
-      }
-    }
-
-    // 0.1 Blacklist / Negative Keywords Check (Word-boundary matching prevents false positives like "internet" or "internal")
-    const blacklistStr = settings?.blacklistKeywords || 'intern, unpaid, bpo, telecaller, faculty, teaching, night shift';
-    const blacklistTokens = blacklistStr.toLowerCase().split(/[,|]/).map(t => t.trim()).filter(t => t.length > 1);
-    const fullTextLower = `${jobTitle} \n ${description}`.toLowerCase();
-
-    function escapeRegex(str) {
-      return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    }
-
-    const matchedBlacklist = blacklistTokens.find(token => {
-      if (!token) return false;
-      let regex;
-      if (token === 'intern') {
-        regex = /\b(?:intern|interns|internship|internships)\b/i;
-      } else {
-        regex = new RegExp(`\\b${escapeRegex(token)}\\b`, 'i');
-      }
-      return regex.test(fullTextLower);
-    });
-
-    if (matchedBlacklist) {
-      log(`⏭️ Skipped: "${jobTitle}" matches blacklist keyword "${matchedBlacklist}".`, 'info');
-      await recordSkip('blacklist');
-      card.style.border = originalBorder;
-      return 'skipped_blacklist';
-    }
-
-    // 0.2 Strict Location Filter (Target City + Remote Only)
-    if (settings?.strictLocation !== false) {
-      const locLower = location.toLowerCase();
-      const rawTarget = (settings?.targetLocation || '').toLowerCase().trim();
-      const targetTokens = rawTarget.split(/[,|]/).map(t => t.trim()).filter(t => t.length > 2);
-      const isRemote = locLower.includes('remote') || fullTextLower.includes('remote') || fullTextLower.includes('work from home');
-      
-      let isCityMatch = targetTokens.length === 0;
-      if (!isCityMatch) {
-        // If target location is India / countrywide, all jobs on in.indeed.com are within target location!
-        if (targetTokens.includes('india') || rawTarget === 'india' || rawTarget === 'all india') {
-          isCityMatch = true;
-        } else {
-          isCityMatch = targetTokens.some(t => {
-            if (t === 'bangalore' || t === 'bengaluru') {
-              return locLower.includes('bangalore') || locLower.includes('bengaluru');
-            }
-            if (t === 'delhi' || t === 'ncr' || t === 'gurgaon' || t === 'gurugram' || t === 'noida') {
-              return locLower.includes('delhi') || locLower.includes('ncr') || locLower.includes('gurgaon') || locLower.includes('gurugram') || locLower.includes('noida');
-            }
-            return locLower.includes(t);
-          });
-        }
-      }
-
-      if (!isRemote && !isCityMatch) {
-        log(`⏭️ Skipped: "${jobTitle}" at "${location}" is outside target location and not Remote.`, 'info');
-        await recordSkip('location');
-        card.style.border = originalBorder;
-        return 'skipped_location';
-      }
-    }
-
-
-    // 1. Salary Check: if job provides salary, only skip if even its UPPER limit is below our floor
-    const minSalaryFloor = settings?.minMonthlySalary !== undefined ? settings.minMonthlySalary : 25000;
-    const sal = parseMonthlySalary(salaryText);
-    if (sal) {
-      if (sal.maxMonthly < minSalaryFloor) {
-        log(`⏭️ Skipped: "${jobTitle}" salary range (₹${sal.minMonthly.toLocaleString()} - ₹${sal.maxMonthly.toLocaleString()}/mo) below ₹${minSalaryFloor.toLocaleString()} floor.`, 'info');
-        await recordSkip('salary');
-        card.style.border = originalBorder;
-        return 'skipped_salary';
-      }
-    }
-
-    // 2. Experience Check
-    const rawUserExp = Number(settings?.userYearsExp);
-    const userExp = (settings?.userYearsExp !== undefined && settings?.userYearsExp !== null && settings?.userYearsExp !== '' && Number.isFinite(rawUserExp)) ? rawUserExp : 1;
-    const expInfo = extractExperienceInfo(jobTitle, description);
-    const reqExp = expInfo.minYears;
-
-    // If experience is explicitly required and exceeds user experience -> SKIP!
-    if (exceedsExperienceLimit(expInfo, userExp)) {
-      const qualifier = expInfo.preferredOnly ? ' (preferred)' : '';
-      const snippet = expInfo.raw ? `"${expInfo.raw}"` : `${reqExp}+ years`;
-      log(`⏭️ Skipped: "${jobTitle}" requires ${snippet}${qualifier} (Your profile: ${userExp} yr).`, 'info');
-      await recordSkip('experience');
-      card.style.border = originalBorder;
-      return 'skipped_experience';
-    }
-
-    // If experience is unlisted and user explicitly requested to skip
-    if (reqExp === null && settings?.unlistedExpAction === 'skip') {
-      log(`⏭️ Skipped: "${jobTitle}" has no experience requirement listed (Policy: Skip).`, 'info');
-      await recordSkip('experience');
-      card.style.border = originalBorder;
-      return 'skipped_unlisted_exp';
-    }
-
-    // 3. Seniority Check
-    if (isSeniorRoleTitle(jobTitle)) {
-      log(`⏭️ Skipped: "${jobTitle}" is a senior/managerial role.`, 'info');
-      await recordSkip('senior');
-      card.style.border = originalBorder;
-      return 'skipped_senior';
-    }
-
-    if (isHalted) {
-      card.style.border = originalBorder;
-      return 'halted';
-    }
-
-    // 4. Criteria matches! Inspect apply button (never click a stale right-side pane button if details came from /viewjob)
-    log(`🎯 Criteria matched for "${jobTitle}"! Checking apply type...`, 'success');
-
+    // Inspect apply button early so company-site jobs with unlisted Indeed exp can still verify their external JD first
     const inspectApplyButtonFromDoc = (root) => {
       if (!root) return { type: 'unknown', element: null, url: '' };
+      const resolveUrl = (raw) => {
+        if (!raw) return '';
+        try { return new URL(raw, window.location.origin).href; } catch (_) { return raw; }
+      };
       if (root.querySelector('#indeedApplyButton, [data-testid="viewjob-indeed-apply"], [data-testid*="indeed-apply" i], [data-indeed-apply="true"], a[href*="smartapply.indeed.com"], a[href*="indeedapply"]')) {
         const el = root.querySelector('a[href*="smartapply.indeed.com"], a[href*="indeedapply"], #indeedApplyButton, [data-testid="viewjob-indeed-apply"]');
-        return { type: 'indeed_apply', element: null, url: el?.getAttribute?.('href') || jobUrl };
+        return { type: 'indeed_apply', element: null, url: resolveUrl(el?.getAttribute?.('href')) || jobUrl };
       }
       const companyLink = root.querySelector('#applyButtonLinkContainer a[href], a[aria-label*="Apply on company site" i], a[aria-label*="Apply on employer site" i], [data-testid="apply-button"] a[href]');
       if (companyLink) {
-        return { type: 'company_site', element: null, url: companyLink.getAttribute('href') || jobUrl };
+        return { type: 'company_site', element: null, url: resolveUrl(companyLink.getAttribute('href')) };
       }
-      const buttons = Array.from(root.querySelectorAll('a, button'));
+      const buttons = typeof root.querySelectorAll === 'function' ? Array.from(root.querySelectorAll('a, button')) : [];
       if (buttons.some(b => /apply on (?:company|employer) (?:site|website)|continue to application/i.test(b.textContent || ''))) {
-        return { type: 'company_site', element: null, url: jobUrl };
+        return { type: 'company_site', element: null, url: '' };
       }
       if (buttons.some(b => /apply with indeed|easily apply|^apply now$/i.test((b.textContent || '').trim()))) {
         return { type: 'indeed_apply', element: null, url: jobUrl };
@@ -1388,6 +1667,35 @@
     };
 
     const applyInfo = isFetchedDetails ? inspectApplyButtonFromDoc(viewPane) : inspectApplyButton(viewPane);
+    const shouldVerifyExternal = applyInfo.type === 'company_site' && !settings?.easyApplyOnly && settings?.verifyExternalJobs !== false;
+
+    const filterResult = evaluateJobFilters({
+      phase: 'indeed',
+      title: jobTitle,
+      company,
+      location,
+      salary: salaryText,
+      description,
+      deferUnlistedExpSkip: shouldVerifyExternal
+    }, settings);
+
+    if (!filterResult.passed) {
+      log(`⏭️ Skipped: ${filterResult.message}`, 'info');
+      await recordSkip(filterResult.reason);
+      card.style.border = originalBorder;
+      return filterResult.returnStatus;
+    }
+
+    const expInfo = filterResult.expInfo;
+    const reqExp = expInfo?.minYears ?? null;
+
+    if (isHalted) {
+      card.style.border = originalBorder;
+      return 'halted';
+    }
+
+    // 4. Criteria matches! Proceed based on apply type
+    log(`🎯 Criteria matched on Indeed for "${jobTitle}"! Checking apply type...`, 'success');
 
     // Subcase A: "Apply with Indeed" -> AUTO-APPLY (or save if user specifically asked to review unlisted exp / fetched fallback)
     if (applyInfo.type === 'indeed_apply') {
@@ -1458,7 +1766,7 @@
       return result.success ? 'applied' : 'saved_incomplete';
     }
 
-    // Subcase B: "Apply on Company Site" -> SAVE ONLY BECAUSE CRITERIA FITS (or skip if easyApplyOnly)
+    // Subcase B: "Apply on Company Site" -> verify external website JD against ALL filters before saving!
     if (applyInfo.type === 'company_site') {
       if (settings?.easyApplyOnly) {
         log(`⏭️ Skipped: "${jobTitle}" requires application on external company site (Easy Apply Only mode active).`, 'info');
@@ -1466,10 +1774,130 @@
         card.style.border = originalBorder;
         return 'skipped_external';
       }
-      log(`📋 Criteria matched! Saving company site job: "${jobTitle}" at "${company}".`, 'info');
-      await recordSave({ jk, title: jobTitle, company, location, salary: salaryText, url: applyInfo.url || jobUrl, reason: 'Criteria Matched (Company Site)' });
+
+      if (settings?.verifyExternalJobs === false) {
+        log(`📋 Criteria matched! Saving company site job (external JD verification disabled): "${jobTitle}" at "${company}".`, 'info');
+        await recordSave({
+          jk,
+          title: jobTitle,
+          company,
+          location,
+          salary: salaryText,
+          url: applyInfo.url || jobUrl,
+          indeedUrl: jobUrl,
+          externalVerified: false,
+          reason: 'Criteria Matched (Company Site)'
+        });
+        card.style.border = originalBorder;
+        return 'saved_company_site';
+      }
+
+      log(`🌐 Opening external site to verify JD for "${jobTitle}" at "${company}"...`, 'info');
+      const extRes = await verifyExternalJobFlow(
+        { jk, title: jobTitle, company, location, salary: salaryText, url: jobUrl },
+        applyInfo
+      );
+
+      if (isHalted || extRes?.status === 'cancelled') {
+        card.style.border = originalBorder;
+        return 'halted';
+      }
+
+      if (extRes?.status === 'verified' && extRes.externalJob) {
+        const ext = extRes.externalJob;
+        const extEval = evaluateJobFilters({
+          phase: 'external',
+          title: jobTitle,
+          externalTitle: ext.title || '',
+          company,
+          externalCompany: ext.company || '',
+          location,
+          externalLocation: ext.location || '',
+          salary: salaryText,
+          externalSalary: ext.salary || '',
+          description,
+          externalDescription: ext.description || ''
+        }, settings);
+
+        if (!extEval.passed) {
+          log(`⏭️ Skipped after external check: ${extEval.message}`, 'info');
+          await recordSkip(extEval.reason);
+          card.style.border = originalBorder;
+          return extEval.returnStatus;
+        }
+
+        const rawFinalUrl = extRes.finalUrl || ext.finalUrl || '';
+        const isUsableFinalUrl = /^https?:\/\//i.test(rawFinalUrl) && !/indeed\.com\/(?:rc\/clk|clk|pagead\/clk|applystart|leaving|redirect)/i.test(rawFinalUrl);
+        const saveUrl = isUsableFinalUrl ? rawFinalUrl : (applyInfo.url || jobUrl);
+        const saveCompany = (company && company !== 'Unknown Company' && !/^confidential$/i.test(company)) ? company : (ext.company || company);
+        const saveLocation = (location && location !== 'Unknown Location') ? location : (ext.location || location);
+        const saveSalary = ext.salary || salaryText;
+        const isUnlistedManualSave = extEval.expInfo?.minYears === null && settings?.unlistedExpAction === 'save';
+        const saveReason = isUnlistedManualSave ? '✅ Verified - Unlisted Exp (Company Site)' : '✅ Verified (Company Site)';
+
+        log(`✅ External JD verified for "${jobTitle}" at "${saveCompany}" — matches all filters! Saving for manual apply.`, 'success');
+        await recordSave({
+          jk,
+          title: jobTitle,
+          company: saveCompany,
+          location: saveLocation,
+          salary: saveSalary,
+          url: saveUrl,
+          indeedUrl: jobUrl,
+          externalVerified: true,
+          reason: saveReason
+        });
+        card.style.border = originalBorder;
+        return 'saved_company_site';
+      }
+
+      if (extRes?.status === 'expired') {
+        log(`⏭️ Skipped: External job "${jobTitle}" appears expired/closed (${extRes.detail || 'closed'}).`, 'info');
+        await recordSkip('external_unverified');
+        card.style.border = originalBorder;
+        return 'skipped_external_expired';
+      }
+
+      const reasonLabelMap = {
+        captcha: 'CAPTCHA / Blocked',
+        login_wall: 'Login Required',
+        not_a_job_page: 'Generic Careers Page',
+        redirected_to_indeed_apply: 'Redirected to Indeed Apply',
+        redirect_stuck: 'Redirect Stuck',
+        non_html_page: 'Non-HTML / Restricted Page',
+        no_tab_opened: 'Link Did Not Open',
+        no_external_url: 'No External URL',
+        tab_closed: 'Tab Closed Early',
+        tab_create_failed: 'Tab Open Failed',
+        timeout: 'Load Timeout'
+      };
+      const shortLabel = reasonLabelMap[extRes?.reason] || extRes?.detail || 'Unreadable Page';
+
+      if (settings?.unverifiedExternalAction === 'save' && !(reqExp === null && settings?.unlistedExpAction === 'skip')) {
+        log(`⚠️ Could not verify external JD for "${jobTitle}" (${shortLabel}). Saving for manual review as configured.`, 'warning');
+        await recordSave({
+          jk,
+          title: jobTitle,
+          company,
+          location,
+          salary: salaryText,
+          url: (extRes?.finalUrl && /^https?:\/\//i.test(extRes.finalUrl)) ? extRes.finalUrl : (applyInfo.url || jobUrl),
+          indeedUrl: jobUrl,
+          externalVerified: false,
+          reason: `⚠️ Unverified External: ${shortLabel}`
+        });
+        card.style.border = originalBorder;
+        return 'saved_company_site_unverified';
+      }
+
+      if (reqExp === null && settings?.unlistedExpAction === 'skip' && settings?.unverifiedExternalAction === 'save') {
+        log(`⏭️ Skipped: Could not verify external JD for "${jobTitle}" (${shortLabel}) and experience is unlisted (Policy: Skip).`, 'warning');
+      } else {
+        log(`⏭️ Skipped: Could not verify external JD for "${jobTitle}" (${shortLabel}). Not saving.`, 'warning');
+      }
+      await recordSkip('external_unverified');
       card.style.border = originalBorder;
-      return 'saved_company_site';
+      return 'skipped_external_unverified';
     }
 
     // Subcase C: Unrecognized / expired apply button -> SKIP (do not keep saving unknown jobs)
@@ -1544,18 +1972,22 @@
 
     try {
       const data = await chrome.storage.local.get(['userProfile', 'autoApplySession']);
-      const profile = data.userProfile || {};
+      let profile = data.userProfile || {};
       let session = data.autoApplySession || {};
-      const settings = session.settings || profile.autoApplierSettings || {};
-      const maxJobs = settings.maxJobsPerSession || 25;
+      let settings = session.settings || profile.autoApplierSettings || {};
+      let maxJobs = settings.maxJobsPerSession || 25;
       const targetQuery = session.targetQuery || settings.targetJobQuery || 'Job Search';
-      const maxScanCeiling = settings.maxScannedJobs || Math.max(500, maxJobs * 10);
+      let maxScanCeiling = settings.maxScannedJobs || Math.max(500, maxJobs * 10);
 
       log(`Starting Auto-Applier crawler loop for "${targetQuery}" (Target: ${maxJobs} jobs)...`, 'info');
 
       while (!isHalted) {
-        const currentData = await chrome.storage.local.get(['autoApplySession']);
+        const currentData = await chrome.storage.local.get(['autoApplySession', 'userProfile']);
         session = currentData.autoApplySession || session;
+        profile = currentData.userProfile || profile;
+        settings = session.settings || profile.autoApplierSettings || settings;
+        maxJobs = settings.maxJobsPerSession || 25;
+        maxScanCeiling = settings.maxScannedJobs || Math.max(500, maxJobs * 10);
         const currentStats = session.stats || { scanned: 0, applied: 0, saved: 0, skipped: 0 };
         const totalProcessed = (currentStats.applied || 0) + (currentStats.saved || 0);
 
@@ -1607,13 +2039,20 @@
         for (const card of cards) {
           if (isHalted) break;
 
-          const freshData = await chrome.storage.local.get(['autoApplySession']);
+          const freshData = await chrome.storage.local.get(['autoApplySession', 'userProfile']);
           if (!freshData.autoApplySession?.isRunning) {
             isHalted = true;
             break;
           }
 
-          const freshStats = freshData.autoApplySession?.stats || {};
+          // Refresh live rules & profile before every card so mid-session edits apply immediately
+          session = freshData.autoApplySession;
+          if (freshData.userProfile) profile = freshData.userProfile;
+          settings = session.settings || profile.autoApplierSettings || settings;
+          maxJobs = settings.maxJobsPerSession || 25;
+          maxScanCeiling = settings.maxScannedJobs || Math.max(500, maxJobs * 10);
+
+          const freshStats = session.stats || {};
           const freshTotal = (freshStats.applied || 0) + (freshStats.saved || 0);
           if (freshTotal >= maxJobs) {
             isHalted = true;
@@ -1706,6 +2145,13 @@
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
       normalizeJobText,
+      parseMonthlySalary,
+      buildBlacklistRegex,
+      isSuppressedBlacklistOccurrence,
+      findBlacklistMatch,
+      hasNonNegatedRemoteMention,
+      matchesTargetLocation,
+      evaluateJobFilters,
       extractExperienceInfo,
       parseExperienceRequirement,
       exceedsExperienceLimit,
@@ -1716,6 +2162,7 @@
       extractStructuredText,
       extractJobDescriptionText,
       waitForJobDetails,
+      verifyExternalJobFlow,
       processJobCard
     };
   }

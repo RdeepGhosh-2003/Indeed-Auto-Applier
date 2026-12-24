@@ -30,7 +30,26 @@ document.addEventListener('DOMContentLoaded', async () => {
   const ruleTargetResume = document.getElementById('rule-target-resume');
   const ruleStrictLocation = document.getElementById('rule-strict-location');
   const ruleEasyApplyOnly = document.getElementById('rule-easy-apply-only');
+  const ruleVerifyExternal = document.getElementById('rule-verify-external');
+  const ruleUnverifiedExternal = document.getElementById('rule-unverified-external');
+  const groupVerifyExternal = document.getElementById('group-verify-external');
+  const groupUnverifiedExternal = document.getElementById('group-unverified-external');
   const btnSaveRules = document.getElementById('btn-save-rules');
+
+  const DEFAULT_BLACKLIST_KEYWORDS = 'intern, unpaid, bpo, telecaller, faculty, teaching, night shift';
+
+  function syncExternalControlsState() {
+    const easyOnly = Boolean(ruleEasyApplyOnly?.checked);
+    const verifyEnabled = Boolean(ruleVerifyExternal?.checked);
+    if (ruleVerifyExternal) ruleVerifyExternal.disabled = easyOnly;
+    if (groupVerifyExternal) groupVerifyExternal.style.opacity = easyOnly ? '0.5' : '1';
+    const disableUnverified = easyOnly || !verifyEnabled;
+    if (ruleUnverifiedExternal) ruleUnverifiedExternal.disabled = disableUnverified;
+    if (groupUnverifiedExternal) groupUnverifiedExternal.style.opacity = disableUnverified ? '0.5' : '1';
+  }
+
+  ruleEasyApplyOnly?.addEventListener('change', syncExternalControlsState);
+  ruleVerifyExternal?.addEventListener('change', syncExternalControlsState);
 
   const profFullName = document.getElementById('prof-fullname');
   const profPhone = document.getElementById('prof-phone');
@@ -150,11 +169,16 @@ document.addEventListener('DOMContentLoaded', async () => {
     ruleUnlistedExp.value = settings.unlistedExpAction || 'apply';
     ruleMaxJobs.value = settings.maxJobsPerSession || 25;
     ruleDelay.value = settings.stepDelayMs || 1500;
-    ruleBlacklist.value = settings.blacklistKeywords || 'intern, unpaid, bpo, telecaller, faculty, teaching, night shift';
+    ruleBlacklist.value = (settings.blacklistKeywords !== undefined && settings.blacklistKeywords !== null)
+      ? settings.blacklistKeywords
+      : DEFAULT_BLACKLIST_KEYWORDS;
     if (ruleCompanyBlacklist) ruleCompanyBlacklist.value = settings.blockedCompanies || '';
     ruleTargetResume.value = settings.targetResumeName || '';
     ruleStrictLocation.checked = settings.strictLocation !== false;
     if (ruleEasyApplyOnly) ruleEasyApplyOnly.checked = !!settings.easyApplyOnly;
+    if (ruleVerifyExternal) ruleVerifyExternal.checked = settings.verifyExternalJobs !== false;
+    if (ruleUnverifiedExternal) ruleUnverifiedExternal.value = settings.unverifiedExternalAction || 'skip';
+    syncExternalControlsState();
 
     profFullName.value = profile.personal?.fullName || '';
     profPhone.value = profile.personal?.phone || '';
@@ -265,13 +289,19 @@ document.addEventListener('DOMContentLoaded', async () => {
       const dateStr = job.savedAt ? new Date(job.savedAt).toLocaleDateString() : 'Recent';
       const salaryTag = job.salary ? `<span style="font-size: 11px; color: var(--accent-success);">${job.salary}</span>` : '';
 
+      const reasonStyle = (job.reason && job.reason.includes('⚠️'))
+        ? 'background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.3);'
+        : ((job.reason && job.reason.includes('✅ Verified'))
+          ? 'background: rgba(16, 185, 129, 0.15); color: #10b981; border: 1px solid rgba(16, 185, 129, 0.3);'
+          : '');
+
       card.innerHTML = `
         <div class="job-card-header">
           <div>
             <div class="job-card-title">${job.title || 'Untitled Role'}</div>
             <div class="job-card-meta">${job.company || 'Unknown Company'} • ${job.location || 'India'}</div>
           </div>
-          <span class="job-card-reason" style="${(job.reason && job.reason.includes('⚠️')) ? 'background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.3);' : ''}">${job.reason || 'Saved'}</span>
+          <span class="job-card-reason" style="${reasonStyle}">${job.reason || 'Saved'}</span>
         </div>
         ${salaryTag ? `<div>${salaryTag}</div>` : ''}
         <div style="font-size: 10px; color: var(--text-secondary);">Saved on: ${dateStr}</div>
@@ -541,6 +571,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       { key: 'location', label: '📍 Outside Target Location', class: 'fill-loc' },
       { key: 'company', label: '🏢 Blocked Company', class: 'fill-company' },
       { key: 'easy_apply', label: '⚡ External Site (Easy Apply Only)', class: 'fill-easy' },
+      { key: 'external_unverified', label: '🌐 External Site Unverified / Closed', class: 'fill-other' },
       { key: 'unrecognized', label: '❓ Unrecognized / Expired', class: 'fill-other' }
     ];
 
@@ -1036,7 +1067,9 @@ document.addEventListener('DOMContentLoaded', async () => {
       blockedCompanies: (ruleCompanyBlacklist?.value || '').trim(),
       targetResumeName: ruleTargetResume.value.trim(),
       strictLocation: ruleStrictLocation.checked,
-      easyApplyOnly: !!ruleEasyApplyOnly?.checked
+      easyApplyOnly: !!ruleEasyApplyOnly?.checked,
+      verifyExternalJobs: ruleVerifyExternal ? ruleVerifyExternal.checked : true,
+      unverifiedExternalAction: ruleUnverifiedExternal ? ruleUnverifiedExternal.value : 'skip'
     };
 
     await chrome.storage.local.set({ autoApplierSettings: customSettings });
@@ -1081,10 +1114,13 @@ document.addEventListener('DOMContentLoaded', async () => {
       blockedCompanies: (ruleCompanyBlacklist?.value || '').trim(),
       targetResumeName: ruleTargetResume.value.trim(),
       strictLocation: ruleStrictLocation.checked,
-      easyApplyOnly: !!ruleEasyApplyOnly?.checked
+      easyApplyOnly: !!ruleEasyApplyOnly?.checked,
+      verifyExternalJobs: ruleVerifyExternal ? ruleVerifyExternal.checked : true,
+      unverifiedExternalAction: ruleUnverifiedExternal ? ruleUnverifiedExternal.value : 'skip'
     };
 
     await chrome.storage.local.set({ autoApplierSettings: updated });
+    chrome.runtime.sendMessage({ action: 'UPDATE_SESSION_SETTINGS', settings: updated }).catch(() => {});
     btnSaveRules.textContent = '✅ Saved!';
     setTimeout(() => { btnSaveRules.textContent = 'Save Rules & Filters'; }, 1500);
   });
