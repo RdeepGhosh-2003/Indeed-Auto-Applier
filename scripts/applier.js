@@ -206,44 +206,589 @@
     return null;
   }
 
-  // Parse experience requirement from text (normalizes unicode dashes and whitespace)
-  function parseExperienceRequirement(title, description) {
-    let fullText = `${title} \n ${description}`.toLowerCase();
-    fullText = fullText.replace(/[\u2010-\u2015\u2212\u2013\u2014]/g, '-');
+  // Normalize whitespace, unicode dashes, quotes, and comparison symbols in job text
+  function normalizeJobText(text) {
+    return String(text || '')
+      .replace(/[\u200B-\u200D\uFEFF]/g, '')
+      .replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, ' ')
+      .replace(/[\u2010-\u2015\u2212\u2013\u2014]/g, '-')
+      .replace(/[\u2018\u2019]/g, "'")
+      .replace(/\uFF0B/g, '+')
+      .replace(/≥/g, '>=')
+      .replace(/≤/g, '<=');
+  }
 
-    // 1. Fresher / 0 years indicators
-    if (/\b(fresher|entry level|intern|trainee|0\s*-\s*1\s*(?:years?|yrs?)|0\s*-\s*2\s*(?:years?|yrs?)|no experience required|freshers(?:\s+are)?\s+welcome)\b/i.test(fullText)) {
-      return 0;
+  function hasRealJk(jk) {
+    return Boolean(jk && !String(jk).startsWith('job_'));
+  }
+
+  function extractJkFromUrl(url) {
+    if (!url) return null;
+    try {
+      const u = new URL(url, window.location.origin);
+      return u.searchParams.get('jk') || u.searchParams.get('vjk') || null;
+    } catch (_) {
+      const m = String(url).match(/[?&](?:jk|vjk)=([a-zA-Z0-9_-]+)/i);
+      return m ? m[1] : null;
     }
+  }
 
-    // 2. Explicit patterns for required experience
-    const expPatterns = [
-      /(?:experience|exp)\s*(?:required|needed|mandatory)?\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*(?:to|-|\+)?\s*(\d+(?:\.\d+)?)?\s*(?:years?|yrs?)/i,
-      /(\d+(?:\.\d+)?)\s*(?:to|-)\s*(\d+(?:\.\d+)?)\s*(?:years?|yrs?)(?:\s+(?:of\s+)?(?:relevant\s+)?experience)?/i,
-      /(\d+(?:\.\d+)?)\s*\+\s*(?:years?|yrs?)(?:\s+(?:of\s+)?(?:relevant\s+)?experience)/i,
-      /(\d+(?:\.\d+)?)\s*(?:years?|yrs?)\s+(?:of\s+)?(?:relevant\s+)?experience/i,
-      /minimum\s*(?:of\s*)?(\d+(?:\.\d+)?)\s*(?:years?|yrs?)/i,
-      /at least\s*(\d+(?:\.\d+)?)\s*(?:years?|yrs?)/i
-    ];
+  function getUrlParam(name) {
+    try {
+      return new URLSearchParams(window.location.search).get(name);
+    } catch (_) {
+      return null;
+    }
+  }
 
-    for (const pat of expPatterns) {
-      const match = fullText.match(pat);
-      if (match && match[1]) {
-        const val = parseFloat(match[1]);
-        if (!isNaN(val) && val >= 0 && val <= 30) {
-          return val;
+  function getTextSignature(text) {
+    const clean = normalizeJobText(text).replace(/\s+/g, ' ').trim().toLowerCase();
+    return `${clean.length}:${clean.slice(0, 220)}`;
+  }
+
+  function normalizeTitleForMatch(title) {
+    return normalizeJobText(title)
+      .toLowerCase()
+      .replace(/\s*-\s*job\s+post\s*$/i, '')
+      .replace(/(?:\.{3}|…)\s*$/, '')
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim();
+  }
+
+  function titlesMatch(cardTitle, paneTitle) {
+    const c = normalizeTitleForMatch(cardTitle);
+    const p = normalizeTitleForMatch(paneTitle);
+    if (!c || !p) return false;
+    if (c === p) return true;
+    const rawCard = normalizeJobText(cardTitle || '').trim();
+    const isCardTruncated = /(\.{3}|…)\s*$/.test(rawCard);
+    if (isCardTruncated && c.length >= 6 && p.startsWith(c)) return true;
+    if (p.length >= 6 && c.startsWith(p) && p.length >= Math.floor(c.length * 0.75)) return true;
+    if (c.length >= 6 && p.startsWith(c) && c.length >= Math.floor(p.length * 0.75)) return true;
+    return false;
+  }
+
+  function companiesMatch(cardCompany, paneCompany) {
+    const c = normalizeJobText(cardCompany).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    const p = normalizeJobText(paneCompany).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    if (!c || !p || c === 'unknown company' || p === 'unknown company') return true;
+    return c === p || c.includes(p) || p.includes(c);
+  }
+
+  function isSeniorRoleTitle(title) {
+    const clean = normalizeJobText(title).toLowerCase();
+    if (!clean) return false;
+    const hasSenior = /(?:^|[\s,(/\-])(?:senior|sr\.?|lead|manager|principal|architect|director|head\s+of)(?=$|[\s,.)/\-])/i.test(clean);
+    const hasJuniorOverride = /(?:^|[\s,(/\-])(?:executive|assistant|junior|jr\.?|trainee|associate)(?=$|[\s,.)/\-])/i.test(clean);
+    return hasSenior && !hasJuniorOverride;
+  }
+
+  const WORD_NUM_MAP = {
+    zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5,
+    six: 6, seven: 7, eight: 8, nine: 9, ten: 10,
+    eleven: 11, twelve: 12, fifteen: 15
+  };
+  const NUM_STR = '(?:\\d+(?:\\.\\d+)?|zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen)';
+  const YEAR_UNIT = '(?:years?\\(s\\)|yrs?\\(s\\)|years?|yrs?\\.?)';
+
+  function parseNumericToken(token) {
+    if (!token) return NaN;
+    const lower = String(token).toLowerCase().trim();
+    if (Object.prototype.hasOwnProperty.call(WORD_NUM_MAP, lower)) return WORD_NUM_MAP[lower];
+    return parseFloat(lower);
+  }
+
+  function getLineBounds(text, start, end) {
+    const lineStart = text.lastIndexOf('\n', Math.max(0, start - 1)) + 1;
+    const nextNl = text.indexOf('\n', end);
+    const lineEnd = nextNl === -1 ? text.length : nextNl;
+    return { lineStart, lineEnd, line: text.slice(lineStart, lineEnd) };
+  }
+
+  function getClauseBounds(text, start, end) {
+    const { lineStart, lineEnd } = getLineBounds(text, start, end);
+    let cStart = lineStart;
+    for (let i = start - 1; i >= lineStart; i--) {
+      const ch = text[i];
+      if (ch === ';' || ch === '|' || ch === '•' || ch === '·' || ch === ',') {
+        cStart = i + 1;
+        break;
+      }
+      if (ch === '.' && (i + 1 >= text.length || /\s/.test(text[i + 1]))) {
+        const beforeDot = text.slice(Math.max(lineStart, i - 8), i + 1).toLowerCase();
+        if (!/(?:min|yrs|yr|exp|e\.g|i\.e|etc|approx|vs|sr|jr)\.$/.test(beforeDot)) {
+          cStart = i + 1;
+          break;
         }
       }
     }
+    let cEnd = lineEnd;
+    for (let i = end; i < lineEnd; i++) {
+      const ch = text[i];
+      if (ch === ';' || ch === '|' || ch === '•' || ch === '·' || ch === ',') {
+        cEnd = i;
+        break;
+      }
+      if (ch === '.' && (i + 1 >= text.length || /\s/.test(text[i + 1]))) {
+        const beforeDot = text.slice(Math.max(cStart, i - 8), i + 1).toLowerCase();
+        if (!/(?:min|yrs|yr|exp|e\.g|i\.e|etc|approx|vs|sr|jr)\.$/.test(beforeDot)) {
+          cEnd = i;
+          break;
+        }
+      }
+    }
+    return { clauseStart: cStart, clauseEnd: cEnd, clause: text.slice(cStart, cEnd).trim() };
+  }
 
-    // 3. Senior role title hints
-    if (/\b(senior|sr\.|lead|manager|principal|architect|head of)\b/i.test(title)) {
-      if (!/\b(executive|assistant|junior|jr\.|trainee|associate)\b/i.test(title)) {
-        return 4;
+  function compareExperienceReqs(a, b) {
+    if (a.minYears !== b.minYears) return a.minYears - b.minYears;
+    return (a.strictGreater ? 1 : 0) - (b.strictGreater ? 1 : 0);
+  }
+
+  function exceedsExperienceLimit(expInfo, userExp) {
+    if (!expInfo || expInfo.minYears === null || expInfo.minYears === undefined) return false;
+    return expInfo.strictGreater ? expInfo.minYears >= userExp : expInfo.minYears > userExp;
+  }
+
+  // Extract structured experience requirement details from title + full job description
+  function extractExperienceInfo(title, description) {
+    const cleanTitle = normalizeJobText(title).toLowerCase();
+    let fullText = normalizeJobText(`${title || ''}\n${description || ''}`).toLowerCase();
+
+    // Collapse worded-with-digit patterns like "three (3) years" -> "3 years"
+    fullText = fullText.replace(
+      /\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen)\s*\(\s*(\d+(?:\.\d+)?)\s*\)(?=[ \t]*(?:\+|to|-|~|years?|yrs?|year\(s\)|yr\(s\)))/gi,
+      '$1'
+    );
+
+    const requiredMatches = [];
+    const structuredPreferredMatches = [];
+
+    const hasRangePrefix = (before) =>
+      /(?:\d+(?:\.\d+)?|zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen)[ \t]*(?:\+[ \t]*)?(?:to|-|~)[ \t]*$/i.test(before);
+
+    const isUpperBoundOnly = (before) =>
+      /(?<!\bnot[ \t]+)(?<!\bno[ \t]+)\b(?:up[ \t]*to|upto|less[ \t]+than|under|below|max\.?|maximum|no[ \t]+more[ \t]+than|not[ \t]+more[ \t]+than|not[ \t]+exceeding|at[ \t]+most|within)[ \t]*(?:of[ \t]+)?$/i.test(before);
+
+    const isNegatedNoExp = (before, after) =>
+      /\b(?:no|without|zero|not[ \t]+requiring)[ \t]+$/i.test(before) ||
+      /^[ \t]*(?:of[ \t]+(?:prior[ \t]+|previous[ \t]+|relevant[ \t]+)?experience[ \t]+)?(?:is[ \t]+)?not[ \t]+(?:required|mandatory|needed|necessary|essential)\b/i.test(after);
+
+    const isNonCandidateContext = (line, clause, rawText, before, after) => {
+      // Education duration ("3-year degree", "4 years bachelor's") when not followed by experience
+      if (/^[ \t]*(?:of[ \t]+)?(?:full[\s-]?time[ \t]+)?(?:degree|bachelor'?s?|master'?s?|diploma|graduation|undergraduate|postgraduate|course|program|b\.?[ \t]*tech|b\.?[ \t]*e\b|b\.?[ \t]*sc|bca|b\.?[ \t]*com|m\.?[ \t]*tech|mca|mba|college|university|schooling)\b/i.test(after)) {
+        return true;
+      }
+      // Bond / agreement / age / warranty / contract duration / career gap / probation
+      if (
+        /^[ \t]*(?:old|of[ \t]+age|ago|bond|service[ \t]+agreement|lock[\s-]?in|commitment|warranty|guarantee|validity|lease|probation|career[ \t]+gap|education[ \t]+gap|employment[ \t]+gap|gap\b|notice\b|contract\b|tenure\b|subscription\b|visa\b|passport\b|in[ \t]+(?:business|operation|operations|existence|the[ \t]+market)|of[ \t]+(?:excellence|innovation|trust|legacy|success|heritage|growth|leadership|service|operations?|industry[ \t]+leadership))\b/i.test(after) ||
+        /\b(?:business|operation|operations|existence|the[ \t]+market)\b/i.test(`${rawText}${after.slice(0, 25)}`) && /\byears?(?:\(s\))?[ \t]+in[ \t]+(?:business|operation|operations|existence|the[ \t]+market)\b/i.test(`${rawText}${after.slice(0, 25)}`)
+      ) {
+        return true;
+      }
+      if (/\b(?:bond|service[ \t]+agreement|lock[\s-]?in|warranty|guarantee|validity|age|aged|age[ \t]+limit|minimum[ \t]+age|career[ \t]+gap|education[ \t]+gap|employment[ \t]+gap|gap[ \t]+of|probation|stay[ \t]+(?:with[ \t]+us[ \t]+)?for(?:\s+at\s+least)?|commit[ \t]+for(?:\s+at\s+least)?|minimum[ \t]+(?:stay|commitment|tenure|bond)(?:\s+of|\s+is|\s*:)?|contract[ \t]+(?:duration|length|period)(?:\s+of|\s+is|\s*:)?|fixed[\s-]term[ \t]+contract(?:\s+of|\s+for)?|passed[ \t]+out[ \t]+in(?:\s+the)?(?:\s+last)?|graduated[ \t]+in(?:\s+the)?(?:\s+last)?|founded|established|celebrating|history[ \t]+of|legacy[ \t]+of|heritage[ \t]+of|operating[ \t]+for|in[ \t]+(?:business|the[ \t]+market|the[ \t]+industry)[ \t]+for|serving[ \t]+(?:clients|customers|businesses|patients|students)[ \t]+for|since|every|next|past|last|for[ \t]+(?:the[ \t]+)?(?:past|last|next|over|more[ \t]+than|nearly|almost|around|about)|over[ \t]+the[ \t]+(?:past|last|next)|in[ \t]+the[ \t]+(?:past|last|next))[ \t]*$/i.test(before)) {
+        return true;
+      }
+      // Company-self boast ("With 15+ years of experience, Acme Corp is a leading...", "We have 20+ years of experience")
+      const hasCandidateReqWord = /\b(?:require|required|requires|requiring|looking[ \t]+for|seeking|must[ \t]+have|should[ \t]+have|need|needed|needs|candidate|applicant|you[ \t]+have|you[ \t]+bring|minimum|min\.?|at[ \t]*least|atleast|experience[ \t]*:|exp[ \t]*:|total[ \t]+work|qualifications?)\b/i.test(line);
+      if (/\b(?:we|our[ \t]+(?:company|team|firm|organization|agency|founders?|leadership|group)|the[ \t]+company)\s+(?:has|have|had|brings?|holds?|boasts?|offers?|celebrates?)[ \t]+$/i.test(before)) {
+        return true;
+      }
+      if (!hasCandidateReqWord && /\b(?:has[ \t]+been[ \t]+(?:a[ \t]+leading|serving|delivering|providing|operating)|is[ \t]+a[ \t]+leading|serving[ \t]+(?:clients|customers|businesses|patients|students|fortune)|years[ \t]+ago|founded|established|celebrating|backed[ \t]+by|trusted[ \t]+for|in[ \t]+business[ \t]+since)\b/i.test(line)) {
+        return true;
+      }
+      // Clause-level company history intro with leading company description immediately after comma
+      if (/^[ \t]*(?:of[ \t]+(?:industry[ \t]+|proven[ \t]+|combined[ \t]+)?experience[ \t]*)?,[ \t]*(?:we|our[ \t]+(?:company|firm|team|organization)|[a-z0-9&' .-]{2,35}[ \t]+is[ \t]+(?:a|an|one[ \t]+of)[ \t]+(?:leading|global|premier|pioneering|trusted|top|fast))/i.test(after)) {
+        return true;
+      }
+      // Bare "years in business" etc. already checked above; guard "years old" inside clause
+      if (/\b(?:aged?|age[ \t]+limit|years[ \t]+old|years[ \t]+of[ \t]+age)\b/i.test(clause)) {
+        return true;
+      }
+      return false;
+    };
+
+    const classifyMatch = (rawText, start, end, minYears, strictGreater, isSingleMatch) => {
+      if (isNaN(minYears) || minYears < 0 || minYears > 25) return;
+      const { lineStart, line } = getLineBounds(fullText, start, end);
+      const { clauseStart, clauseEnd, clause } = getClauseBounds(fullText, start, end);
+      const before = fullText.slice(Math.max(lineStart, start - 75), start);
+      const after = fullText.slice(end, Math.min(fullText.length, end + 95));
+
+      if (isSingleMatch && hasRangePrefix(before)) return;
+      if (isNonCandidateContext(line, clause, rawText, before, after)) return;
+
+      let effectiveMin = minYears;
+      let effectiveStrict = Boolean(strictGreater);
+
+      if (isNegatedNoExp(before, after)) {
+        effectiveMin = 0;
+        effectiveStrict = false;
+      } else if (isSingleMatch && isUpperBoundOnly(before)) {
+        effectiveMin = 0;
+        effectiveStrict = false;
+      } else if (
+        /\b(?:not|no)[ \t]+(?:more[ \t]+than|exceeding|over|above)[ \t]*$/i.test(before) ||
+        (/^(?:more[ \t]+than|greater[ \t]+than|exceeding|over|above|>)/i.test(rawText.trim()) && /\b(?:not|no)[ \t]+$/i.test(before))
+      ) {
+        effectiveMin = 0;
+        effectiveStrict = false;
+      }
+
+      // Separate preferred/optional mentions from hard requirements
+      const afterShort = fullText.slice(end, Math.min(clauseEnd, end + 40));
+      const clauseHasRequired = /\b(?:required|mandatory|must[ \t]+have|minimum|min\.?|at[ \t]*least|atleast|essential|needed)\b/i.test(clause);
+      const isProseOptional = !clauseHasRequired && /\b(?:is[ \t]+a[ \t]+plus|would[ \t]+be[ \t]+a[ \t]+plus|a[ \t]+plus|nice[\s-]to[\s-]have|bonus|added[ \t]+advantage|an[ \t]+advantage|desirable|desired|optional)\b/i.test(clause);
+      const isStructuredPreferred = /\([ \t]*preferred[ \t]*\)/i.test(afterShort) || (!clauseHasRequired && /\bpreferred\b/i.test(clause));
+
+      if (isProseOptional) return;
+
+      const entry = {
+        minYears: effectiveMin,
+        strictGreater: effectiveStrict,
+        raw: normalizeJobText(rawText).replace(/\s+/g, ' ').trim(),
+        start,
+        end
+      };
+
+      if (isStructuredPreferred) {
+        structuredPreferredMatches.push(entry);
+      } else {
+        requiredMatches.push(entry);
+      }
+    };
+
+    const runRegex = (regex, handler) => {
+      regex.lastIndex = 0;
+      let m;
+      while ((m = regex.exec(fullText)) !== null) {
+        if (m[0].length === 0) {
+          regex.lastIndex++;
+          continue;
+        }
+        handler(m);
+      }
+    };
+
+    // A. Range patterns ("0-1 year", "2-4 yrs", "3 to 5 years", "3 - 5 year(s)")
+    runRegex(
+      new RegExp(`(${NUM_STR})[ \\t]*(?:\\+[ \\t]*)?(?:to|-|~)[ \\t]*(${NUM_STR})[ \\t]*\\+?[ \\t]*${YEAR_UNIT}(?!\\w)`, 'gi'),
+      (m) => {
+        const minVal = parseNumericToken(m[1]);
+        const maxVal = parseNumericToken(m[2]);
+        if (isNaN(minVal) || isNaN(maxVal) || maxVal < minVal || maxVal > 35) return;
+        classifyMatch(m[0], m.index, m.index + m[0].length, minVal, false, false);
+      }
+    );
+
+    // B. Prefix range without trailing unit ("Experience: 3 - 5", "Exp (in years): 2-4", "Years of experience: 3 to 5")
+    runRegex(
+      new RegExp(
+        `(?:years?[ \\t]+of[ \\t]+(?:[a-z]+[ \\t]+)?experience|(?:total[ \\t]+|relevant[ \\t]+|work[ \\t]+|minimum[ \\t]+|min\\.?[ \\t]+|required[ \\t]+)?(?:experience|exp\\.?(?!\\w))(?:[ \\t]*(?:required|needed|mandatory|total|relevant|work|in[ \\t]+years|\\(in[ \\t]+years\\)|\\(years\\)|range))?)[ \\t]*[:\\-][ \\t]*(?:min\\.?|minimum|at[ \\t]*least|atleast)?[ \\t]*(${NUM_STR})[ \\t]*(?:to|-|~)[ \\t]*(${NUM_STR})(?![ \\t]*(?:months?|mos?|days?|weeks?|hrs?|hours?|lpa|lakhs?|k|%|cr|crores?|\\/|\\d))`,
+        'gi'
+      ),
+      (m) => {
+        const minVal = parseNumericToken(m[1]);
+        const maxVal = parseNumericToken(m[2]);
+        if (isNaN(minVal) || isNaN(maxVal) || maxVal < minVal || maxVal > 35) return;
+        classifyMatch(m[0], m.index, m.index + m[0].length, minVal, false, false);
+      }
+    );
+
+    // C. Strict greater-than ("more than 2 years", "over 2 yrs", "above 2 years", "> 2 years")
+    runRegex(
+      new RegExp(`(?:more[ \\t]+than|greater[ \\t]+than|over|above|exceeding|>)[ \\t]*(${NUM_STR})[ \\t]*\\+?[ \\t]*${YEAR_UNIT}(?!\\w)`, 'gi'),
+      (m) => {
+        const val = parseNumericToken(m[1]);
+        classifyMatch(m[0], m.index, m.index + m[0].length, val, true, true);
+      }
+    );
+
+    // D. Prefix single ("Experience: 3+", "Experience required: >2 years", "Experience (in years): 3", "Years of experience: 3+")
+    runRegex(
+      new RegExp(
+        `(?:years?[ \\t]+of[ \\t]+(?:[a-z]+[ \\t]+)?experience|(?:total[ \\t]+|relevant[ \\t]+|work[ \\t]+|minimum[ \\t]+|min\\.?[ \\t]+|required[ \\t]+)?(?:experience|exp\\.?(?!\\w))(?:[ \\t]*(?:required|needed|mandatory|is|of|in[ \\t]+years|\\(in[ \\t]+years\\)|\\(years\\))){0,3})[ \\t]*[:\\-][ \\t]*(?:(more[ \\t]+than|greater[ \\t]+than|over|above|exceeding|>)[ \\t]*|(?:>=|min\\.?|minimum|at[ \\t]*least|atleast|around|approx\\.?)?[ \\t]*)(${NUM_STR})(?:[ \\t]*(\\+))?(?![ \\t]*(?:to|-|~)[ \\t]*\\d)(?![ \\t]*(?:months?|mos?|days?|weeks?|hrs?|hours?|lpa|lakhs?|k|%|cr|crores?|\\/|\\d|old\\b))`,
+        'gi'
+      ),
+      (m) => {
+        const isStrict = Boolean(m[1]);
+        const val = parseNumericToken(m[2]);
+        classifyMatch(m[0], m.index, m.index + m[0].length, val, isStrict, true);
+      }
+    );
+
+    // E. Minimum / at least / >= ("minimum 3 years", "min. 3 yrs", "at least 3 years", "atleast 3 yrs", ">= 3 years")
+    runRegex(
+      new RegExp(`(?:minimum|min\\.?|at[ \\t]*least|atleast|>=)[ \\t]*(?:of[ \\t]+)?(${NUM_STR})[ \\t]*\\+?[ \\t]*${YEAR_UNIT}(?!\\w)`, 'gi'),
+      (m) => {
+        const val = parseNumericToken(m[1]);
+        classifyMatch(m[0], m.index, m.index + m[0].length, val, false, true);
+      }
+    );
+
+    // F. Plus / and above / or more ("3+ years", "3+ yrs", "3 years+", "3 years and above", "3 or more years")
+    runRegex(
+      new RegExp(`(${NUM_STR})[ \\t]*\\+[ \\t]*${YEAR_UNIT}(?!\\w)|(${NUM_STR})[ \\t]*${YEAR_UNIT}[ \\t]*(?:\\+|and[ \\t]+above|&[ \\t]*above|or[ \\t]+more|or[ \\t]+above)|(${NUM_STR})[ \\t]+or[ \\t]+more[ \\t]+${YEAR_UNIT}(?!\\w)`, 'gi'),
+      (m) => {
+        const val = parseNumericToken(m[1] || m[2] || m[3]);
+        classifyMatch(m[0], m.index, m.index + m[0].length, val, false, true);
+      }
+    );
+
+    // G. General "N year(s) [of/in/with ...] experience/exp" (allows up to 4 adjective/domain words on same line)
+    runRegex(
+      new RegExp(`(${NUM_STR})[ \\t]*${YEAR_UNIT}(?:'s?|[ \\t]+(?:of|in|with))?[ \\t]+(?:[a-z0-9/&'-]+[ \\t]+){0,4}(?:experience|exp\\.?(?!\\w))`, 'gi'),
+      (m) => {
+        // Ignore if the matched middle words themselves contain "year"/"yr" (avoids bridging two separate mentions)
+        if (/\b(?:years?|yrs?)\b/i.test(m[0].slice(m[1].length + 5, m[0].length - 10))) return;
+        const val = parseNumericToken(m[1]);
+        classifyMatch(m[0], m.index, m.index + m[0].length, val, false, true);
+      }
+    );
+
+    // H. Indeed structured qualification lines & suffix keywords ("Total work: 3 years (Required)", "SQL: 3 years (Preferred)", "3 years required")
+    runRegex(
+      new RegExp(`(${NUM_STR})[ \\t]*${YEAR_UNIT}[ \\t]*(?:\\([ \\t]*(?:required|mandatory|preferred|min\\.?|minimum)[ \\t]*\\)|\\b(?:required|mandatory|minimum|needed|preferred)\\b|\\bmin\\.?(?!\\w))`, 'gi'),
+      (m) => {
+        const val = parseNumericToken(m[1]);
+        classifyMatch(m[0], m.index, m.index + m[0].length, val, false, true);
+      }
+    );
+
+    // I. Requirement verb + N years without repeating word "experience" ("must have 3 years in SQL", "requires 3 years working with Excel")
+    runRegex(
+      new RegExp(`(?:require[sd]?|must[ \\t]+have|should[ \\t]+have|need(?:s)?|looking[ \\t]+for|seeking|possess|candidate[ \\t]+with)[ \\t]+(?:at[ \\t]+least[ \\t]+|min\\.?[ \\t]+|minimum[ \\t]+(?:of[ \\t]+)?)?(${NUM_STR})[ \\t]*\\+?[ \\t]*${YEAR_UNIT}(?!\\w)`, 'gi'),
+      (m) => {
+        const val = parseNumericToken(m[1]);
+        classifyMatch(m[0], m.index, m.index + m[0].length, val, false, true);
+      }
+    );
+
+    // J. Bullet/phrase with "N years in/working/as a/managing/..." (same line)
+    runRegex(
+      new RegExp(`(${NUM_STR})[ \\t]*\\+?[ \\t]*${YEAR_UNIT}(?=[ \\t]+(?:in|working|managing|leading|handling|developing|building|supporting|using|as[ \\t]+a)[ \\t]+)`, 'gi'),
+      (m) => {
+        const val = parseNumericToken(m[1]);
+        classifyMatch(m[0], m.index, m.index + m[0].length, val, false, true);
+      }
+    );
+
+    // 1. If any hard/unqualified experience requirements were found, pick the STRICTEST minimum
+    if (requiredMatches.length > 0) {
+      let strictest = requiredMatches[0];
+      for (let i = 1; i < requiredMatches.length; i++) {
+        if (compareExperienceReqs(requiredMatches[i], strictest) > 0) {
+          strictest = requiredMatches[i];
+        }
+      }
+      return {
+        minYears: strictest.minYears,
+        strictGreater: strictest.strictGreater,
+        raw: strictest.raw,
+        source: 'required',
+        preferredOnly: false
+      };
+    }
+
+    // 2. Check genuine fresher / entry-level signals (only when NO explicit required experience exists)
+    const hasTitleFresher = /(?:^|[\s,(/\-])(?:fresher|freshers|entry[\s-]level|trainee|intern|internship)(?=$|[\s,.)/\-])/i.test(cleanTitle);
+    const hasExplicitFresherLine = /^\s*(?:fresher|freshers|entry[\s-]level|no experience|0 years?)\s*$/im.test(fullText);
+    const hasFresherPhrase = (() => {
+      const fresherRegex = /\b(?:freshers?(?:[ \t]+(?:are|is|can|may))?[ \t]+(?:welcome|apply|eligible|encouraged|preferred)|suitable[ \t]+for[ \t]+freshers?|open[ \t]+to[ \t]+freshers?|entry[\s-]level[ \t]+(?:role|position|job|candidate|opportunity)|no[ \t]+(?:prior[ \t]+|previous[ \t]+)?experience[ \t]+(?:required|needed|necessary)|experience[ \t]*[:\-][ \t]*fresher|experience[ \t]+(?:is[ \t]+)?not[ \t]+required)\b/gi;
+      let m;
+      while ((m = fresherRegex.exec(fullText)) !== null) {
+        const { clause } = getClauseBounds(fullText, m.index, m.index + m[0].length);
+        if (!/\b(?:need[ \t]+not|not[ \t]+for|not[ \t]+an?|not[ \t]+suitable|not[ \t]+eligible|cannot|can't|won't|will[ \t]+not|no[ \t]+freshers?)\b/i.test(clause)) {
+          return true;
+        }
+      }
+      return false;
+    })();
+
+    if (hasTitleFresher || hasExplicitFresherLine || hasFresherPhrase) {
+      return { minYears: 0, strictGreater: false, raw: 'fresher/entry-level', source: 'fresher', preferredOnly: false };
+    }
+
+    // 3. Fall back to Indeed structured/standalone Preferred experience when nothing else is listed
+    if (structuredPreferredMatches.length > 0) {
+      let strictest = structuredPreferredMatches[0];
+      for (let i = 1; i < structuredPreferredMatches.length; i++) {
+        if (compareExperienceReqs(structuredPreferredMatches[i], strictest) > 0) {
+          strictest = structuredPreferredMatches[i];
+        }
+      }
+      return {
+        minYears: strictest.minYears,
+        strictGreater: strictest.strictGreater,
+        raw: strictest.raw,
+        source: 'preferred',
+        preferredOnly: true
+      };
+    }
+
+    // 4. Senior role title hint (when no explicit years appear in description)
+    if (isSeniorRoleTitle(title)) {
+      return { minYears: 4, strictGreater: false, raw: String(title || '').trim(), source: 'senior_title', preferredOnly: false };
+    }
+
+    return { minYears: null, strictGreater: false, raw: '', source: 'unlisted', preferredOnly: false };
+  }
+
+  // Backward-compatible numeric wrapper for experience requirement parsing
+  function parseExperienceRequirement(title, description) {
+    const info = extractExperienceInfo(title, description);
+    return info.minYears;
+  }
+
+  function findJobViewPane(doc = document) {
+    const candidates = [
+      '#jobsearch-ViewjobPaneWrapper',
+      'div[data-testid="jobsearch-ViewjobPaneWrapper"]',
+      '#vjs-container',
+      '.jobsearch-RightPane',
+      '.jobsearch-JobComponent',
+      '#viewJobSSRRoot'
+    ];
+    for (const sel of candidates) {
+      const el = doc.querySelector(sel);
+      if (el && (doc !== document || el.offsetWidth > 0 || el.offsetHeight > 0)) {
+        return { container: el, doc, iframe: null };
+      }
+    }
+    const iframe = doc.querySelector('iframe#vjs-container-iframe, iframe[name="vjs-container-iframe"], iframe[src*="viewjob"]');
+    if (iframe) {
+      try {
+        const idoc = iframe.contentDocument || iframe.contentWindow?.document;
+        if (idoc && idoc.body) {
+          const inner = idoc.querySelector('#viewJobSSRRoot, .jobsearch-JobComponent, #jobsearch-ViewjobPaneWrapper') || idoc.body;
+          return { container: inner, doc: idoc, iframe };
+        }
+      } catch (_) {}
+    }
+    return { container: null, doc, iframe: null };
+  }
+
+  function findDescriptionElement(scope, doc = document) {
+    const root = scope || doc;
+    if (!root) return null;
+    return root.querySelector(
+      '#jobDescriptionText, [data-testid="jobDescriptionText"], .jobsearch-jobDescriptionText, [id^="jobDescriptionText"], .jobsearch-JobComponent-description'
+    );
+  }
+
+  function getCardTitle(card) {
+    if (!card) return '';
+    const spanTitle = card.querySelector('h2.jobTitle span[title], a.jcs-JobTitle span[title]')?.getAttribute('title');
+    if (spanTitle && spanTitle.trim()) return spanTitle.trim();
+    return (card.querySelector('h2.jobTitle, .jobTitle, a.jcs-JobTitle')?.textContent || '').trim();
+  }
+
+  function getCardCompany(card) {
+    if (!card) return '';
+    return (card.querySelector('[data-testid="company-name"], span[data-testid="company-name"], .companyName')?.textContent || '').trim();
+  }
+
+  function getPaneTitle(pane) {
+    if (!pane) return '';
+    return (pane.querySelector(
+      'h2[data-testid="simpler-jobTitle"], [data-testid="jobsearch-JobInfoHeader-title"], .jobsearch-JobInfoHeader-title, h1.jobTitle, h2.jobTitle'
+    )?.textContent || '').trim();
+  }
+
+  function getPaneCompany(pane) {
+    if (!pane) return '';
+    return (pane.querySelector(
+      'div[data-testid="inlineHeader-companyName"], [data-company-name="true"], [data-testid="company-name"], .companyName'
+    )?.textContent || '').trim();
+  }
+
+  // Strictly inspect job key inside the right-side pane (never document-wide, avoiding matching left-side cards)
+  function getPaneJobKey(container, doc = document) {
+    if (!container) return null;
+    const directJk = container.getAttribute?.('data-jk');
+    if (directJk) return directJk;
+
+    const scopedSelectors = [
+      '#indeedApplyButton',
+      '[data-testid="viewjob-indeed-apply"]',
+      '[data-testid*="indeed-apply" i]',
+      '#applyButtonLinkContainer a[href]',
+      '[data-testid="apply-button"] a[href]',
+      '[data-testid="save-job-button"][data-jk]',
+      'button[data-jk]',
+      'h2[data-testid="simpler-jobTitle"] a[href]',
+      '.jobsearch-JobInfoHeader-title-container a[href]',
+      '[data-testid="jobsearch-JobInfoHeader-title"] a[href]',
+      '[data-jk]'
+    ];
+
+    for (const sel of scopedSelectors) {
+      const nodes = container.querySelectorAll(sel);
+      for (const el of nodes) {
+        if (el.closest?.('[data-testid*="similar" i], [class*="SimilarJobs" i], [id*="similar" i]')) continue;
+        const attrJk = el.getAttribute?.('data-jk');
+        if (attrJk) return attrJk;
+        const href = el.getAttribute?.('href') || '';
+        const jkFromHref = extractJkFromUrl(href);
+        if (jkFromHref) return jkFromHref;
       }
     }
 
-    return null; // Unlisted
+    if (doc && doc !== document) {
+      const canonical = doc.querySelector('link[rel="canonical"]')?.getAttribute('href') || '';
+      const jkFromCanonical = extractJkFromUrl(canonical);
+      if (jkFromCanonical) return jkFromCanonical;
+    }
+
+    return null;
+  }
+
+  // Extract clean text preserving line boundaries in both live DOM and DOMParser documents
+  function extractStructuredText(rootEl) {
+    if (!rootEl) return '';
+    try {
+      const clone = rootEl.cloneNode(true);
+      const noiseSelectors = [
+        'script', 'style', 'svg', 'noscript',
+        '[data-testid*="similar" i]', '[class*="SimilarJobs" i]', '[id*="similar" i]',
+        '[data-testid*="report" i]', '[class*="ReportJob" i]', 'button[aria-label*="report job" i]',
+        '[data-testid*="company-review" i]', '[id*="mosaic-vj" i]'
+      ];
+      clone.querySelectorAll(noiseSelectors.join(',')).forEach(n => n.remove());
+      clone.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
+      const blockTags = 'p, div, li, tr, h1, h2, h3, h4, h5, h6, section, article, ul, ol, dt, dd, blockquote';
+      clone.querySelectorAll(blockTags).forEach(el => {
+        if (el.parentNode) {
+          el.appendChild(el.ownerDocument.createTextNode('\n'));
+        }
+      });
+      return normalizeJobText(clone.textContent || '')
+        .split('\n')
+        .map(line => line.replace(/[ \t]+/g, ' ').trim())
+        .filter(Boolean)
+        .join('\n');
+    } catch (_) {
+      return normalizeJobText(rootEl.innerText || rootEl.textContent || '').trim();
+    }
+  }
+
+  function extractJobDescriptionText(viewPane, descEl) {
+    const paneText = viewPane ? extractStructuredText(viewPane) : '';
+    const descText = descEl ? extractStructuredText(descEl) : '';
+    if (paneText && (!descEl || (viewPane && viewPane.contains && viewPane.contains(descEl)))) {
+      return paneText;
+    }
+    return [paneText, descText].filter(Boolean).join('\n').trim();
+  }
+
+  function isPaneLoading(container, descEl) {
+    if (!descEl) return true;
+    if (container?.getAttribute?.('aria-busy') === 'true') return true;
+    if (container?.querySelector?.('[aria-busy="true"]')) {
+      const busyDesc = descEl.closest?.('[aria-busy="true"]');
+      if (busyDesc) return true;
+    }
+    return false;
   }
 
   // Inspect Apply Button type in details pane
@@ -304,38 +849,142 @@
     return { type: 'unknown', element: null };
   }
 
-  // Wait for right-side job description to load for the specific clicked card
-  async function waitForJobDetails(card, maxWaitMs = 3500) {
-    const cardTitle = (card?.querySelector('h2.jobTitle, .jobTitle, a.jcs-JobTitle')?.textContent || '').trim().toLowerCase();
-    const cardJk = card?.getAttribute('data-jk') || card?.querySelector('[data-jk]')?.getAttribute('data-jk') || null;
-    const start = Date.now();
+  // Fetch full job description from same-origin /viewjob?jk=... when right-side pane fails to sync
+  async function fetchJobDetailsFallback(jk) {
+    if (!hasRealJk(jk) || typeof fetch !== 'function' || typeof DOMParser !== 'function') return null;
+    const url = `${window.location.origin}/viewjob?jk=${encodeURIComponent(jk)}`;
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 6000) : null;
+    try {
+      const resp = await fetch(url, {
+        credentials: 'same-origin',
+        headers: { 'Accept': 'text/html' },
+        signal: controller ? controller.signal : undefined
+      });
+      if (!resp || !resp.ok) return null;
+      const html = await resp.text();
+      if (!html) return null;
+      const lowerHtml = html.toLowerCase();
+      // Do not treat verification/captcha/auth walls as valid job descriptions
+      if (
+        (lowerHtml.includes('cf-chl-') || lowerHtml.includes('just a moment...') || lowerHtml.includes('captcha')) &&
+        !lowerHtml.includes('jobdescriptiontext')
+      ) {
+        return null;
+      }
+      const parsedDoc = new DOMParser().parseFromString(html, 'text/html');
+      const root = parsedDoc.querySelector('#viewJobSSRRoot, .jobsearch-JobComponent, #jobsearch-ViewjobPaneWrapper') || parsedDoc.body;
+      const descEl = findDescriptionElement(root, parsedDoc);
+      if (!descEl) return null;
+      const descText = extractStructuredText(descEl);
+      if (descText.length < 30) return null;
+      return { source: 'fetch', container: root, doc: parsedDoc, descEl };
+    } catch (_) {
+      return null;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
 
-    // Give Indeed's React SPA a moment to initiate the fetch/render
-    await sleep(400);
+  // Wait for right-side job description to actually switch to and match the clicked card
+  async function waitForJobDetails(card, maxWaitMs = 6000) {
+    const cardTitle = getCardTitle(card);
+    const cardCompany = getCardCompany(card);
+    const cardJk = card?.getAttribute('data-jk') || card?.querySelector('[data-jk]')?.getAttribute('data-jk') ||
+                   card?.querySelector('a[id^="job_"]')?.id?.replace('job_', '') || null;
+    const realCardJk = hasRealJk(cardJk) ? cardJk : null;
+
+    // Snapshot previous pane state BEFORE clicking so we never accept stale previous-card details
+    const prevPane = findJobViewPane(document);
+    const prevVjk = getUrlParam('vjk');
+    const prevPaneJk = prevPane.container ? getPaneJobKey(prevPane.container, prevPane.doc) : null;
+    const prevDescEl = prevPane.container ? findDescriptionElement(prevPane.container, prevPane.doc) : null;
+    const prevDescSig = prevDescEl ? getTextSignature(prevDescEl.textContent) : '';
+    const prevTitleNorm = normalizeTitleForMatch(prevPane.container ? getPaneTitle(prevPane.container) : '');
+
+    const paneMatchesCurrentCard = (pane, descEl, elapsedMs) => {
+      if (!pane?.container || !descEl) return false;
+      if (isPaneLoading(pane.container, descEl)) return false;
+      const descClean = normalizeJobText(descEl.textContent || '').trim();
+      if (descClean.length < 30) return false;
+
+      const paneJk = getPaneJobKey(pane.container, pane.doc);
+      const urlVjk = getUrlParam('vjk');
+      const paneTitle = getPaneTitle(pane.container);
+      const paneCompany = getPaneCompany(pane.container);
+      const descSig = getTextSignature(descClean);
+      const descUpdated = !prevDescSig || descEl !== prevDescEl || descSig !== prevDescSig;
+
+      // Reject immediately if the pane explicitly advertises a DIFFERENT job key
+      if (realCardJk && paneJk && paneJk !== realCardJk) {
+        return false;
+      }
+
+      // Rule 1: Pane itself carries the exact matching jk
+      if (realCardJk && paneJk && paneJk === realCardJk) {
+        if (prevPaneJk === realCardJk || descUpdated || elapsedMs >= 1500) {
+          return true;
+        }
+        return false;
+      }
+
+      // Rule 2: URL ?vjk= matches cardJk AND pane content switched / matches title
+      if (realCardJk && urlVjk && urlVjk === realCardJk) {
+        const titleOk = !cardTitle || !paneTitle || titlesMatch(cardTitle, paneTitle);
+        if (prevVjk === realCardJk && titleOk) return true;
+        if (descUpdated && titleOk) return true;
+        return false;
+      }
+
+      // Rule 3: No jk present on pane or URL -> require strict title (+ company) match & content update
+      if (cardTitle && paneTitle && titlesMatch(cardTitle, paneTitle) && companiesMatch(cardCompany, paneCompany)) {
+        const titleChanged = prevTitleNorm && normalizeTitleForMatch(cardTitle) !== prevTitleNorm;
+        if (!titleChanged || descUpdated || normalizeTitleForMatch(paneTitle) !== prevTitleNorm) {
+          return true;
+        }
+      }
+
+      return false;
+    };
+
+    // Fast path: Card #1 is often already pre-selected and fully rendered on initial load
+    if (paneMatchesCurrentCard(prevPane, prevDescEl, 0)) {
+      return { source: 'pane', container: prevPane.container, doc: prevPane.doc, descEl: prevDescEl };
+    }
+
+    const clickable = card?.querySelector('h2.jobTitle a, a.jcs-JobTitle, a[data-jk], h2 a') || card;
+    triggerClick(clickable);
+
+    const start = Date.now();
+    let retriedClick = false;
+    await sleep(350);
 
     while (Date.now() - start < maxWaitMs) {
       if (isHalted) return null;
-      const viewPane = document.querySelector('#jobsearch-ViewjobPaneWrapper, .jobsearch-JobComponent, div[data-testid="jobsearch-ViewjobPaneWrapper"]');
-      const desc = document.querySelector('#jobDescriptionText, .jobsearch-jobDescriptionText, [data-testid="jobDescriptionText"]');
+      const elapsed = Date.now() - start;
 
-      if (desc && desc.textContent.trim().length > 30) {
-        if (viewPane && cardJk) {
-          const paneJk = viewPane.querySelector(`[data-jk="${cardJk}"]`) || document.querySelector(`[data-jk="${cardJk}"]`);
-          if (paneJk) return desc;
-        }
-        if (cardTitle && viewPane) {
-          const paneTitle = (viewPane.querySelector('h2[data-testid="simpler-jobTitle"], .jobsearch-JobInfoHeader-title, h1.jobTitle, h2.jobTitle')?.textContent || '').trim().toLowerCase();
-          if (paneTitle && (paneTitle.includes(cardTitle.slice(0, 15)) || cardTitle.includes(paneTitle.slice(0, 15)))) {
-            return desc;
-          }
-        }
-        if (Date.now() - start > 800) {
-          return desc;
-        }
+      // Retry click once if React missed the initial click right after scroll
+      if (!retriedClick && elapsed >= 2200) {
+        retriedClick = true;
+        triggerClick(clickable);
       }
+
+      const pane = findJobViewPane(document);
+      const descEl = pane.container ? findDescriptionElement(pane.container, pane.doc) : null;
+      if (paneMatchesCurrentCard(pane, descEl, elapsed)) {
+        return { source: 'pane', container: pane.container, doc: pane.doc, descEl };
+      }
+
       await sleep(200);
     }
-    return document.querySelector('#jobDescriptionText, .jobsearch-jobDescriptionText, [data-testid="jobDescriptionText"]');
+
+    // Never return a stale previous-card description; fall back to same-origin /viewjob fetch
+    if (realCardJk && !isHalted) {
+      log(`ℹ️ Details pane did not sync in time for "${cardTitle || realCardJk}". Fetching full job description...`, 'info');
+      return await fetchJobDetailsFallback(realCardJk);
+    }
+
+    return null;
   }
 
   // Execute Indeed Apply wizard flow across new-tab smartapply, modal, and cross-origin iframe
@@ -543,12 +1192,9 @@
       return 'already_processed';
     }
 
-    // Click card to open right-side details
-    const clickable = card.querySelector('h2.jobTitle a, a.jcs-JobTitle, a[data-jk], h2 a') || card;
-    triggerClick(clickable);
-
-    // Wait for details pane to load
-    const descEl = await waitForJobDetails(card, 3500);
+    // Click card and wait for VERIFIED right-side details (or same-origin /viewjob fallback)
+    const cardTitleFallback = getCardTitle(card);
+    const details = await waitForJobDetails(card, 6000);
     if (isHalted) {
       card.style.border = originalBorder;
       return 'halted';
@@ -566,26 +1212,33 @@
       await sendMessageAsync({ action: 'SAVE_JOB', countScanned: true, applyId, job: jobPayload });
     };
 
-    const viewPane = document.querySelector('#jobsearch-ViewjobPaneWrapper, .jobsearch-JobComponent, div[data-testid="jobsearch-ViewjobPaneWrapper"], #vjs-container');
-    const scope = viewPane || document;
+    if (!details || !details.descEl) {
+      log(`⏭️ Skipped: Could not load/verify job description for "${cardTitleFallback || jk}".`, 'warning');
+      await recordSkip('unrecognized');
+      card.style.border = originalBorder;
+      return 'skipped_unverified_desc';
+    }
 
-    const titleEl = scope.querySelector('h2[data-testid="simpler-jobTitle"], .jobsearch-JobInfoHeader-title, h1.jobTitle, h2.jobTitle, [data-testid="jobsearch-JobInfoHeader-title"]') || card.querySelector('h2.jobTitle, .jobTitle, a.jcs-JobTitle');
-    const companyEl = scope.querySelector('div[data-testid="inlineHeader-companyName"], [data-company-name="true"], [data-testid="company-name"], .companyName') || card.querySelector('[data-testid="company-name"], span[data-testid="company-name"], .companyName');
-    const locationEl = scope.querySelector('div[data-testid="inlineHeader-companyLocation"], [data-testid="text-location"], .companyLocation') || card.querySelector('[data-testid="text-location"], div[data-testid="text-location"], .companyLocation');
+    const viewPane = details.container;
+    const descEl = details.descEl;
+    const isFetchedDetails = details.source === 'fetch';
+    const scope = viewPane || details.doc || document;
+
+    const titleEl = scope.querySelector('h2[data-testid="simpler-jobTitle"], .jobsearch-JobInfoHeader-title, h1.jobTitle, h2.jobTitle, [data-testid="jobsearch-JobInfoHeader-title"]');
+    const companyEl = scope.querySelector('div[data-testid="inlineHeader-companyName"], [data-company-name="true"], [data-testid="company-name"], .companyName');
+    const locationEl = scope.querySelector('div[data-testid="inlineHeader-companyLocation"], [data-testid="text-location"], .companyLocation');
     const salaryEl = scope.querySelector('div[data-testid="attribute_snippet_testid"], div[data-testid="job-salary-snippet"], #salaryInfoAndJobType, .salary-snippet-container, [data-testid*="salary" i]') || card.querySelector('.salary-snippet-container, [data-testid="attribute_snippet_testid"], [data-testid="job-salary-snippet"], [data-testid*="salary" i]');
 
-    const jobTitle = titleEl ? titleEl.textContent.trim() : 'Unknown Role';
-    const company = companyEl ? companyEl.textContent.trim() : 'Unknown Company';
-    const location = locationEl ? locationEl.textContent.trim() : 'Unknown Location';
+    const jobTitle = (titleEl ? titleEl.textContent.trim().replace(/\s*-\s*job\s+post\s*$/i, '') : '') || cardTitleFallback || 'Unknown Role';
+    const company = (companyEl ? companyEl.textContent.trim() : '') || getCardCompany(card) || 'Unknown Company';
+    const location = (locationEl ? locationEl.textContent.trim() : '') || (card.querySelector('[data-testid="text-location"], div[data-testid="text-location"], .companyLocation')?.textContent.trim() || '') || 'Unknown Location';
     const salaryText = salaryEl ? salaryEl.textContent.trim() : '';
-    
-    // Read the ENTIRE job details pane (captures tags like Fresher, full description, etc. regardless of scroll position)
-    const paneText = viewPane ? (viewPane.innerText || viewPane.textContent || '') : '';
-    const descText = descEl ? (descEl.innerText || descEl.textContent || '') : '';
-    const description = `${paneText}\n${descText}`.trim();
-    const jobUrl = (jk && !jk.startsWith('job_')) ? `https://in.indeed.com/viewjob?jk=${jk}` : window.location.href;
 
-    log(`🔍 Inspecting: "${jobTitle}" at "${company}" (${location})`, 'info');
+    // Read verified job details + full job description (excludes recommendation widgets/noise)
+    const description = extractJobDescriptionText(viewPane, descEl);
+    const jobUrl = hasRealJk(jk) ? `${window.location.origin}/viewjob?jk=${jk}` : window.location.href;
+
+    log(`🔍 Inspecting: "${jobTitle}" at "${company}" (${location})${isFetchedDetails ? ' [via /viewjob]' : ''}`, 'info');
 
     // 0. Blocked Companies / Agency Check
     const blockedCompaniesStr = settings?.blockedCompanies || '';
@@ -675,12 +1328,16 @@
     }
 
     // 2. Experience Check
-    const userExp = settings?.userYearsExp !== undefined ? settings.userYearsExp : 1;
-    const reqExp = parseExperienceRequirement(jobTitle, description);
+    const rawUserExp = Number(settings?.userYearsExp);
+    const userExp = (settings?.userYearsExp !== undefined && settings?.userYearsExp !== null && settings?.userYearsExp !== '' && Number.isFinite(rawUserExp)) ? rawUserExp : 1;
+    const expInfo = extractExperienceInfo(jobTitle, description);
+    const reqExp = expInfo.minYears;
 
     // If experience is explicitly required and exceeds user experience -> SKIP!
-    if (reqExp !== null && reqExp > userExp) {
-      log(`⏭️ Skipped: "${jobTitle}" requires ${reqExp}+ years of experience (Your profile: ${userExp} yr).`, 'info');
+    if (exceedsExperienceLimit(expInfo, userExp)) {
+      const qualifier = expInfo.preferredOnly ? ' (preferred)' : '';
+      const snippet = expInfo.raw ? `"${expInfo.raw}"` : `${reqExp}+ years`;
+      log(`⏭️ Skipped: "${jobTitle}" requires ${snippet}${qualifier} (Your profile: ${userExp} yr).`, 'info');
       await recordSkip('experience');
       card.style.border = originalBorder;
       return 'skipped_experience';
@@ -695,8 +1352,7 @@
     }
 
     // 3. Seniority Check
-    if (/\b(senior|sr\.|lead|manager|principal|architect|director|head of)\b/i.test(jobTitle) &&
-        !/\b(executive|assistant|junior|jr\.|trainee|associate)\b/i.test(jobTitle)) {
+    if (isSeniorRoleTitle(jobTitle)) {
       log(`⏭️ Skipped: "${jobTitle}" is a senior/managerial role.`, 'info');
       await recordSkip('senior');
       card.style.border = originalBorder;
@@ -708,18 +1364,45 @@
       return 'halted';
     }
 
-    // 4. Criteria matches! Inspect apply button
+    // 4. Criteria matches! Inspect apply button (never click a stale right-side pane button if details came from /viewjob)
     log(`🎯 Criteria matched for "${jobTitle}"! Checking apply type...`, 'success');
 
-    const applyInfo = inspectApplyButton(viewPane);
+    const inspectApplyButtonFromDoc = (root) => {
+      if (!root) return { type: 'unknown', element: null, url: '' };
+      if (root.querySelector('#indeedApplyButton, [data-testid="viewjob-indeed-apply"], [data-testid*="indeed-apply" i], [data-indeed-apply="true"], a[href*="smartapply.indeed.com"], a[href*="indeedapply"]')) {
+        const el = root.querySelector('a[href*="smartapply.indeed.com"], a[href*="indeedapply"], #indeedApplyButton, [data-testid="viewjob-indeed-apply"]');
+        return { type: 'indeed_apply', element: null, url: el?.getAttribute?.('href') || jobUrl };
+      }
+      const companyLink = root.querySelector('#applyButtonLinkContainer a[href], a[aria-label*="Apply on company site" i], a[aria-label*="Apply on employer site" i], [data-testid="apply-button"] a[href]');
+      if (companyLink) {
+        return { type: 'company_site', element: null, url: companyLink.getAttribute('href') || jobUrl };
+      }
+      const buttons = Array.from(root.querySelectorAll('a, button'));
+      if (buttons.some(b => /apply on (?:company|employer) (?:site|website)|continue to application/i.test(b.textContent || ''))) {
+        return { type: 'company_site', element: null, url: jobUrl };
+      }
+      if (buttons.some(b => /apply with indeed|easily apply|^apply now$/i.test((b.textContent || '').trim()))) {
+        return { type: 'indeed_apply', element: null, url: jobUrl };
+      }
+      return { type: 'unknown', element: null, url: '' };
+    };
 
-    // Subcase A: "Apply with Indeed" -> AUTO-APPLY (or save if user specifically asked to review unlisted exp)
+    const applyInfo = isFetchedDetails ? inspectApplyButtonFromDoc(viewPane) : inspectApplyButton(viewPane);
+
+    // Subcase A: "Apply with Indeed" -> AUTO-APPLY (or save if user specifically asked to review unlisted exp / fetched fallback)
     if (applyInfo.type === 'indeed_apply') {
       if (reqExp === null && settings?.unlistedExpAction === 'save') {
         log(`📋 Experience unlisted: Saving "${jobTitle}" for manual review as configured.`, 'info');
         await recordSave({ jk, title: jobTitle, company, location, salary: salaryText, url: jobUrl, reason: 'Unlisted Experience (Manual Review)' });
         card.style.border = originalBorder;
         return 'saved_unlisted_exp';
+      }
+
+      if (isFetchedDetails || !applyInfo.element) {
+        log(`📋 Details pane was out of sync for "${jobTitle}"; saving for manual apply instead of clicking stale button.`, 'warning');
+        await recordSave({ jk, title: jobTitle, company, location, salary: salaryText, url: jobUrl, reason: '⚠️ Pane Out of Sync (Manual Apply)' });
+        card.style.border = originalBorder;
+        return 'saved_pane_fallback';
       }
 
       log(`🚀 "Apply with Indeed" found! Triggering application for "${jobTitle}"...`, 'info');
@@ -1019,6 +1702,23 @@
       setTimeout(runCrawlLoop, 2000);
     }
   });
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = {
+      normalizeJobText,
+      extractExperienceInfo,
+      parseExperienceRequirement,
+      exceedsExperienceLimit,
+      isSeniorRoleTitle,
+      titlesMatch,
+      companiesMatch,
+      getPaneJobKey,
+      extractStructuredText,
+      extractJobDescriptionText,
+      waitForJobDetails,
+      processJobCard
+    };
+  }
 
   console.log('[Indeed Auto-Applier] Core applier engine loaded.');
 })();
