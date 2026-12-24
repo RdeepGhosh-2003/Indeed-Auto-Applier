@@ -493,10 +493,15 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         console.warn('[Background] Ignored SESSION_COMPLETED from non-session tab:', sender.tab.id);
         return { status: 'ignored' };
       }
-      await handleSessionCompletedInternal(request.summary);
-      return { status: 'ok' };
+      const extInfo = await handleSessionCompletedInternal(request.summary);
+      return { status: 'ok', extInfo };
     })
-      .then(res => sendResponse(res))
+      .then(async (res) => {
+        if (res?.extInfo?.extTabToClose) {
+          await closeExternalCheckTab(res.extInfo.extTabToClose, res.extInfo.extSourceTabId);
+        }
+        sendResponse({ status: res?.status || 'ok' });
+      })
       .catch(err => sendResponse({ status: 'error', error: err.message }));
     return true;
   }
@@ -1031,9 +1036,13 @@ async function handleQueryResultsFinished(summary, fromQueryIndex) {
 
 // Session complete handler (internal, called inside enqueueStorageOp or via handleSessionCompleted)
 async function handleSessionCompletedInternal(summary = {}) {
-  const data = await chrome.storage.local.get(['autoApplySession', 'sessionHistory']);
+  const data = await chrome.storage.local.get(['autoApplySession', 'sessionHistory', 'pendingExternalCheck']);
   const session = data.autoApplySession || {};
   session.isRunning = false;
+
+  const rawExtTabId = data.pendingExternalCheck?.tabId || null;
+  const extSourceTabId = data.pendingExternalCheck?.sourceTabId || null;
+  const extTabToClose = (rawExtTabId && rawExtTabId !== extSourceTabId && rawExtTabId !== session.tabId) ? rawExtTabId : null;
 
   const finalStats = {
     scanned: Math.max(session.stats?.scanned || 0, summary.scanned || 0),
@@ -1083,10 +1092,15 @@ async function handleSessionCompletedInternal(summary = {}) {
       console.warn('[Background] Notification exception:', err);
     }
   }
+
+  return { extTabToClose, extSourceTabId };
 }
 
-function handleSessionCompleted(summary = {}) {
-  return enqueueStorageOp(() => handleSessionCompletedInternal(summary));
+async function handleSessionCompleted(summary = {}) {
+  const extInfo = await enqueueStorageOp(() => handleSessionCompletedInternal(summary));
+  if (extInfo?.extTabToClose) {
+    await closeExternalCheckTab(extInfo.extTabToClose, extInfo.extSourceTabId);
+  }
 }
 
 // Self-contained extractor injected into external company career pages (and their iframes)
@@ -2115,6 +2129,10 @@ if (typeof module !== 'undefined' && module.exports) {
     handleStartExternalJobCheck,
     handleGetExternalCheckStatus,
     handleCancelExternalCheck,
+    handleSessionCompletedInternal,
+    handleSessionCompleted,
+    handleStopAutoApply,
+    handleStartAutoApply,
     runExternalJobVerification
   };
 }

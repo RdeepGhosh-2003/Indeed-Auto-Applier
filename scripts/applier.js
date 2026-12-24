@@ -410,13 +410,15 @@
   }
 
   function matchesTargetLocation(location, targetLocation, fullText) {
-    const locLower = normalizeJobText(location || '').toLowerCase();
+    const locNorm = normalizeJobText(location || '');
+    const locLower = locNorm.toLowerCase();
     const rawTarget = normalizeJobText(targetLocation || '').toLowerCase().trim();
     const targetTokens = rawTarget.split(/[,|]/).map(t => t.trim()).filter(t => t.length > 2);
     const foreignOnlyRe = /\b(?:united\s+states|u\.?s\.?a\.?|united\s+kingdom|u\.?k\.?|canada|australia|germany|singapore|dubai|uae|united\s+arab\s+emirates|ireland|netherlands|france|poland|philippines)\b/i;
+    const foreignUsAbbrRe = /(?:^|[^A-Za-z0-9_])US(?=$|[^A-Za-z0-9_])|(?:^|[^A-Za-z0-9_])[Uu]\.[Ss]\.(?=$|[^A-Za-z0-9_])/;
 
     const isIndiaTarget = targetTokens.includes('india') || rawTarget === 'india' || rawTarget === 'all india';
-    if (isIndiaTarget && foreignOnlyRe.test(locLower) && !/\bindia\b/i.test(locLower)) {
+    if (isIndiaTarget && (foreignOnlyRe.test(locLower) || foreignUsAbbrRe.test(locNorm)) && !/\bindia\b/i.test(locLower)) {
       return false;
     }
 
@@ -1584,7 +1586,11 @@
     }
 
     // Fallback when button has no href (only click buttons or target="_blank" links so we never leave the search tab)
-    if (startRes.awaitingTab && applyInfo?.element) {
+    if (startRes.awaitingTab) {
+      if (!applyInfo?.element) {
+        await sendMessageAsync({ action: 'CANCEL_EXTERNAL_CHECK', checkId: startRes.checkId }, 2000);
+        return { status: 'failed', reason: 'no_external_url', detail: 'No external link URL found' };
+      }
       const tag = (applyInfo.element.tagName || '').toUpperCase();
       const targetAttr = (applyInfo.element.getAttribute?.('target') || '').toLowerCase();
       if (tag === 'BUTTON' || targetAttr === '_blank' || !applyInfo.element.getAttribute?.('href')) {
@@ -1836,6 +1842,14 @@
       }
 
       log(`🌐 Opening external site to verify JD for "${jobTitle}" at "${company}"...`, 'info');
+      const isRedirectOrApplyUrl = (u) => /(?:indeed\.com|indeed\.co\.[a-z]{2})\/(?:rc\/clk|m\/clk|clk|pagead\/a?clk|applystart|leaving|redirect|beta\/indeedapply|post-apply|apply(?:\/|\?|$))/i.test(u) || /smartapply\.indeed\.com|indeedapply\.com|ia\.indeed\.com|secure\.indeed\.com/i.test(u);
+      const pickSafeExternalUrl = (...candidates) => {
+        for (const cand of candidates) {
+          if (cand && /^https?:\/\//i.test(cand) && !isRedirectOrApplyUrl(cand)) return cand;
+        }
+        return jobUrl;
+      };
+
       const extRes = await verifyExternalJobFlow(
         { jk, title: jobTitle, company, location, salary: salaryText, url: jobUrl },
         applyInfo
@@ -1878,10 +1892,7 @@
           return extEval.returnStatus;
         }
 
-        const isRedirectOrApplyUrl = (u) => /(?:indeed\.com|indeed\.co\.[a-z]{2})\/(?:rc\/clk|m\/clk|clk|pagead\/a?clk|applystart|leaving|redirect|beta\/indeedapply|post-apply|apply(?:\/|\?|$))/i.test(u) || /smartapply\.indeed\.com|indeedapply\.com|ia\.indeed\.com|secure\.indeed\.com/i.test(u);
-        const rawFinalUrl = extRes.finalUrl || ext.finalUrl || '';
-        const isUsableFinalUrl = /^https?:\/\//i.test(rawFinalUrl) && !isRedirectOrApplyUrl(rawFinalUrl);
-        const saveUrl = isUsableFinalUrl ? rawFinalUrl : (applyInfo.url || jobUrl);
+        const saveUrl = pickSafeExternalUrl(extRes.finalUrl, ext.finalUrl, applyInfo.url);
         const saveCompany = (company && company !== 'Unknown Company' && !/^confidential$/i.test(company)) ? company : (ext.company || company);
         const saveLocation = (location && location !== 'Unknown Location') ? location : (ext.location || location);
         const saveSalary = parseMonthlySalary(ext.salary) ? ext.salary : (salaryText || ext.salary);
@@ -1935,10 +1946,7 @@
       const shortLabel = reasonLabelMap[extRes?.reason] || extRes?.detail || 'Unreadable Page';
 
       if (activeSettingsFail?.unverifiedExternalAction === 'save' && !(reqExp === null && activeSettingsFail?.unlistedExpAction === 'skip')) {
-        const isRedirectOrApplyUrl = (u) => /(?:indeed\.com|indeed\.co\.[a-z]{2})\/(?:rc\/clk|m\/clk|clk|pagead\/a?clk|applystart|leaving|redirect|beta\/indeedapply|post-apply|apply(?:\/|\?|$))/i.test(u) || /smartapply\.indeed\.com|indeedapply\.com|ia\.indeed\.com|secure\.indeed\.com/i.test(u);
-        const safeUnverifiedUrl = (extRes?.finalUrl && /^https?:\/\//i.test(extRes.finalUrl) && !isRedirectOrApplyUrl(extRes.finalUrl))
-          ? extRes.finalUrl
-          : (applyInfo.url && !isRedirectOrApplyUrl(applyInfo.url) ? applyInfo.url : jobUrl);
+        const safeUnverifiedUrl = pickSafeExternalUrl(extRes?.finalUrl, applyInfo.url);
         log(`⚠️ Could not verify external JD for "${jobTitle}" (${shortLabel}). Saving for manual review as configured.`, 'warning');
         await recordSave({
           jk,
@@ -2143,6 +2151,13 @@
         if (isHalted) break;
 
         const postCardData = await chrome.storage.local.get(['autoApplySession']);
+        if (postCardData.autoApplySession && !postCardData.autoApplySession.isRunning) {
+          isHalted = true;
+          break;
+        }
+        const postSettings = postCardData.autoApplySession?.settings || settings;
+        maxJobs = postSettings.maxJobsPerSession || maxJobs;
+        maxScanCeiling = postSettings.maxScannedJobs || Math.max(500, maxJobs * 10);
         const postStats = postCardData.autoApplySession?.stats || currentStats;
         const postTotal = (postStats.applied || 0) + (postStats.saved || 0);
 
@@ -2150,6 +2165,12 @@
           log(`🎯 Session goal reached (${postTotal}/${maxJobs} jobs processed).`, 'success');
           await sendMessageAsync({ action: 'SESSION_COMPLETED', summary: postStats });
           updateFloatingPill(`🎉 Completed ${postTotal} jobs (${postStats.applied || 0} applied, ${postStats.saved || 0} saved)!`, true);
+          break;
+        }
+        if (postStats.scanned >= maxScanCeiling) {
+          log(`🏁 Scan limit reached (${postStats.scanned} scanned, ${postTotal} processed).`, 'warning');
+          await sendMessageAsync({ action: 'SESSION_COMPLETED', summary: postStats });
+          updateFloatingPill(`🏁 Finished: ${postTotal} jobs (${postStats.applied || 0} applied, ${postStats.saved || 0} saved)!`, true);
           break;
         }
 
@@ -2228,7 +2249,8 @@
       waitForJobDetails,
       inspectApplyButton,
       verifyExternalJobFlow,
-      processJobCard
+      processJobCard,
+      runCrawlLoop
     };
   }
 
