@@ -113,7 +113,7 @@
       pill.innerHTML = `
         <div style="position: fixed; bottom: 20px; right: 20px; z-index: 2147483647; background: #0f172a; color: #f8fafc; border: 1px solid #3b82f6; box-shadow: 0 10px 25px rgba(0,0,0,0.5); border-radius: 30px; padding: 8px 16px; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; font-size: 13px; font-weight: 600; display: flex; align-items: center; gap: 10px; cursor: default;">
           <span id="pill-dot" style="width: 8px; height: 8px; border-radius: 50%; background: #10b981; box-shadow: 0 0 8px #10b981; display: inline-block;"></span>
-          <span id="pill-text">${text}</span>
+          <span id="pill-text"></span>
           <button id="pill-stop-btn" style="background: #ef4444; color: white; border: none; border-radius: 12px; padding: 4px 10px; font-size: 11px; font-weight: 700; cursor: pointer;">⏹ Stop</button>
         </div>
       `;
@@ -168,9 +168,9 @@
     if (!salaryStr) return null;
     const lower = normalizeJobText(salaryStr).toLowerCase().replace(/,/g, '');
 
-    if (lower.includes('₹') || lower.includes('inr') || /\brs\.?\b/.test(lower) || /\bl\.?p\.?a\.?\b/.test(lower) || /\blakhs?\b/.test(lower) || /\blacs?\b/.test(lower)) {
+    if (lower.includes('₹') || lower.includes('inr') || /\brs\.?\b/.test(lower) || /\bl\.?p\.?a\.?\b/.test(lower) || /\blakhs?\b/.test(lower) || /\blacs?\b/.test(lower) || /\b\d+(?:\.\d+)?\s*l\s*(?:per\s*(?:annum|year)|\/\s*(?:yr|year|annum)|p\.?a\.?)\b/.test(lower)) {
       const lpaVals = [];
-      const lpaRe = /(\d+(?:\.\d+)?)\s*(?:(?:-|to|~)\s*(\d+(?:\.\d+)?))?\s*(?:l\.?p\.?a\.?|lakhs?(?:\s*p\.?a\.?|\s*per\s*(?:annum|year))?|lacs?(?:\s*p\.?a\.?|\s*per\s*(?:annum|year))?)\b/gi;
+      const lpaRe = /(\d+(?:\.\d+)?)\s*(?:(?:-|to|~)\s*(\d+(?:\.\d+)?))?\s*(?:l\.?p\.?a\.?|lakhs?(?:\s*p\.?a\.?|\s*per\s*(?:annum|year))?|lacs?(?:\s*p\.?a\.?|\s*per\s*(?:annum|year))?|l\s*(?:per\s*(?:annum|year)|\/\s*(?:yr|year|annum)|p\.?a\.?))(?![a-z0-9_])/gi;
       let lm;
       while ((lm = lpaRe.exec(lower)) !== null) {
         const a = parseFloat(lm[1]);
@@ -184,56 +184,76 @@
         return { minMonthly: Math.min(...lpaVals), maxMonthly: Math.max(...lpaVals) };
       }
 
-      const isExplicitYearly = /\b(?:year|yearly|yr|l\.?p\.?a\.?|annum|p\.?a\.?)\b/.test(lower);
-      const isExplicitMonthly = /\b(?:month|monthly|pm|mo)\b/.test(lower) || lower.includes('per month') || /\/\s*mo\b/.test(lower);
-      const isExplicitDaily = /\b(?:day|daily|per day)\b/.test(lower);
-      const isExplicitHourly = /\b(?:hour|hourly|hr|per hour)\b/.test(lower);
+      // Strip obvious non-salary IDs/codes/calendar years before numeric token extraction
+      const scrubbed = lower
+        .replace(/\b(?:job|req(?:uisition)?|ref(?:erence)?|posting|vacancy|role|position)\s*(?:id|no\.?|code|#)\s*[:#\-]?\s*\d+\b/gi, ' ')
+        .replace(/\(\s*(?:19|20)\d{2}\s*\)/g, ' ');
 
-      const toMonthly = (val) => {
-        if (isExplicitYearly) {
-          return Math.round(val / 12);
+      const monthlyRe = /\b(?:month|monthly|pm|p\.m\.?|mo)\b|per\s+month|\/\s*mo\b|\/\s*month\b/;
+      const yearlyRe = /\b(?:year|yearly|yr|l\.?p\.?a\.?|annum|p\.?a\.?)\b|\/\s*yr\b|\/\s*year\b/;
+      const dailyRe = /\b(?:day|daily)\b|per\s+day|\/\s*day\b/;
+      const hourlyRe = /\b(?:hour|hourly|hr)\b|per\s+hour|\/\s*hr\b|\/\s*hour\b/;
+
+      const isExplicitYearly = yearlyRe.test(scrubbed);
+      const isExplicitMonthly = monthlyRe.test(scrubbed);
+      const isExplicitDaily = dailyRe.test(scrubbed);
+      const isExplicitHourly = hourlyRe.test(scrubbed);
+
+      const unitForContext = (afterText, fallbackMixed) => {
+        if (fallbackMixed) {
+          if (monthlyRe.test(afterText)) return 'monthly';
+          if (yearlyRe.test(afterText)) return 'yearly';
+          if (dailyRe.test(afterText)) return 'daily';
+          if (hourlyRe.test(afterText)) return 'hourly';
         }
-        if (isExplicitMonthly) {
-          return val;
-        }
-        if (isExplicitDaily) {
-          return val * 22;
-        }
-        if (isExplicitHourly) {
-          return val * 176;
-        }
-        if (val >= 10000 && val <= 80000) {
-          return val;
-        }
-        if (val > 80000) {
-          return Math.round(val / 12);
-        }
+        if (isExplicitYearly && !isExplicitMonthly) return 'yearly';
+        if (isExplicitMonthly && !isExplicitYearly) return 'monthly';
+        if (isExplicitDaily) return 'daily';
+        if (isExplicitHourly) return 'hourly';
+        return 'auto';
+      };
+
+      const toMonthly = (val, unit = 'auto') => {
+        if (unit === 'yearly') return Math.round(val / 12);
+        if (unit === 'monthly') return val;
+        if (unit === 'daily') return val * 22;
+        if (unit === 'hourly') return val * 176;
+        if (val >= 10000 && val <= 80000) return val;
+        if (val > 80000) return Math.round(val / 12);
         return val;
       };
 
+      const isMixedPeriod = isExplicitMonthly && isExplicitYearly;
       const kVals = [];
       const kRe = /(\d+(?:\.\d+)?)\s*k\b/gi;
       let km;
-      while ((km = kRe.exec(lower)) !== null) {
+      while ((km = kRe.exec(scrubbed)) !== null) {
         const val = parseFloat(km[1]) * 1000;
-        if (Number.isFinite(val) && val > 100) kVals.push(toMonthly(val));
+        const nearAfter = scrubbed.slice(km.index + km[0].length, km.index + km[0].length + 22);
+        if (Number.isFinite(val) && val > 100) kVals.push(toMonthly(val, unitForContext(nearAfter, isMixedPeriod)));
       }
       if (kVals.length > 0) {
         return { minMonthly: Math.min(...kVals), maxMonthly: Math.max(...kVals) };
       }
 
-      const nums = lower.match(/\d+/g);
-      if (!nums || nums.length === 0) return null;
-
+      const numRe = /\d+/g;
+      const monthlyVals = [];
       const minTokenVal = isExplicitHourly ? 10 : 100;
-      const parsedVals = nums.map(n => parseInt(n, 10)).filter(n => !isNaN(n) && n >= minTokenVal);
-      if (parsedVals.length === 0) return null;
+      let nm;
+      while ((nm = numRe.exec(scrubbed)) !== null) {
+        const n = parseInt(nm[0], 10);
+        if (isNaN(n) || n < minTokenVal) continue;
+        // Skip standalone 4-digit calendar years (e.g. 2025/2026) when not directly prefixed by currency
+        const beforeNum = scrubbed.slice(Math.max(0, nm.index - 6), nm.index);
+        if (!/[₹]|inr|rs/i.test(beforeNum) && /^20[2-3]\d$/.test(nm[0]) && scrubbed.length > 12) {
+          continue;
+        }
+        const nearAfter = scrubbed.slice(nm.index + nm[0].length, nm.index + nm[0].length + 24);
+        monthlyVals.push(toMonthly(n, unitForContext(nearAfter, isMixedPeriod)));
+      }
+      if (monthlyVals.length === 0) return null;
 
-      const monthlyVals = parsedVals.map(toMonthly);
-      const minMonthly = Math.min(...monthlyVals);
-      const maxMonthly = Math.max(...monthlyVals);
-
-      return { minMonthly, maxMonthly };
+      return { minMonthly: Math.min(...monthlyVals), maxMonthly: Math.max(...monthlyVals) };
     }
 
     return null;
@@ -419,7 +439,14 @@
     const foreignUsAbbrRe = /(?:^|[^A-Za-z0-9_])US(?=$|[^A-Za-z0-9_])|(?:^|[^A-Za-z0-9_])[Uu]\.[Ss]\.(?=$|[^A-Za-z0-9_])/;
 
     const isIndiaTarget = targetTokens.includes('india') || rawTarget === 'india' || rawTarget === 'all india';
-    if (isIndiaTarget && (foreignOnlyRe.test(locLower) || foreignUsAbbrRe.test(locNorm)) && !/\bindia\b/i.test(locLower)) {
+    const isIndianCityTarget = isIndiaTarget || targetTokens.some(t =>
+      /\b(?:bangalore|bengaluru|mumbai|pune|hyderabad|chennai|kolkata|delhi|ncr|gurgaon|gurugram|noida|ahmedabad|jaipur|kochi|cochin|indore|bhubaneswar|chandigarh|coimbatore|nagpur|lucknow|thiruvananthapuram|trivandrum|visakhapatnam|vizag|surat|vadodara|mysore|mysuru|mangalore)\b/i.test(t)
+    );
+    const hasForeignUsCode = !/\b(?:join|with|contact|follow|for|reach|tell|meet|email|call)\s+US\b/i.test(locNorm) &&
+      foreignUsAbbrRe.test(locNorm);
+    const hasForeignStateOrCity = /,\s*(?:AL|AK|AZ|CA|CO|CT|DE|FL|HI|ID|IL|IA|KS|KY|ME|MD|MA|MI|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|PA|RI|SC|SD|TX|UT|VT|VA|WA|WV|WI|WY|DC|ON|BC|QC|AB|NSW|VIC)\b/.test(locNorm) ||
+      /\b(?:houston|austin|dallas|chicago|seattle|boston|new york|san francisco|los angeles|toronto|vancouver|london|sydney|melbourne|dublin)\b/i.test(locLower);
+    if (isIndianCityTarget && (foreignOnlyRe.test(locLower) || hasForeignUsCode || hasForeignStateOrCity) && !/\bindia\b/i.test(locLower)) {
       return false;
     }
 
@@ -771,7 +798,7 @@
       if (/\b(?:we|our[ \t]+(?:company|team|firm|organization|agency|founders?|leadership|group)|the[ \t]+company)\s+(?:has|have|had|brings?|holds?|boasts?|offers?|celebrates?)[ \t]+$/i.test(before)) {
         return true;
       }
-      if (!hasCandidateReqWord && /\b(?:has[ \t]+been[ \t]+(?:a[ \t]+leading|serving|delivering|providing|operating)|is[ \t]+a[ \t]+leading|serving[ \t]+(?:clients|customers|businesses|patients|students|fortune)|years[ \t]+ago|founded|established|celebrating|backed[ \t]+by|trusted[ \t]+for|in[ \t]+business[ \t]+since)\b/i.test(line)) {
+      if (!hasCandidateReqWord && /\b(?:has[ \t]+been[ \t]+(?:a[ \t]+leading|serving|delivering|providing|operating)|is[ \t]+a[ \t]+leading|serving[ \t]+(?:clients|customers|businesses|patients|students|fortune)|combined[ \t]+(?:leadership|experience|expertise)|industry[ \t]+leadership|years[ \t]+ago|founded|established|celebrating|backed[ \t]+by|trusted[ \t]+for|in[ \t]+business[ \t]+since)\b/i.test(line)) {
         return true;
       }
       // Clause-level company history intro with leading company description immediately after comma
@@ -2123,6 +2150,7 @@
       let maxScanCeiling = settings.maxScannedJobs || Math.max(500, maxJobs * 10);
 
       log(`Starting Auto-Applier crawler loop for "${targetQuery}" (Target: ${maxJobs} jobs)...`, 'info');
+      let emptyPageRetries = 0;
 
       while (!isHalted && myRunId === activeRunId) {
         const currentData = await chrome.storage.local.get(['autoApplySession', 'userProfile']);
@@ -2176,10 +2204,25 @@
         }
 
         if (cards.length === 0) {
-          log('No job cards found on page. Waiting for page load...', 'warning');
+          const bodyLower = (document.body?.innerText || document.body?.textContent || '').toLowerCase();
+          const isExplicitNoResults = bodyLower.includes('did not match any jobs') ||
+                                      bodyLower.includes('no jobs found') ||
+                                      bodyLower.includes('we couldn\'t find any jobs');
+          emptyPageRetries++;
+          if (isExplicitNoResults || emptyPageRetries >= 6) {
+            log(isExplicitNoResults ? 'No matching job results found on page. Finishing session.' : 'No job cards loaded after multiple retries. Finishing session.', 'warning');
+            const finalData = await chrome.storage.local.get(['autoApplySession']);
+            const finalStats = finalData.autoApplySession?.stats || currentStats;
+            const finalProcessed = (finalStats.applied || 0) + (finalStats.saved || 0);
+            updateFloatingPill(`🏁 Finished: ${finalProcessed} jobs (${finalStats.applied || 0} applied, ${finalStats.saved || 0} saved)!`, true);
+            await sendMessageAsync({ action: 'SESSION_COMPLETED', summary: finalStats });
+            break;
+          }
+          log(`No job cards found on page (retry ${emptyPageRetries}/6). Waiting for page load...`, 'warning');
           await sleep(3000);
           continue;
         }
+        emptyPageRetries = 0;
 
         let processedAnyOnPage = false;
 

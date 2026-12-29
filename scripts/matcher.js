@@ -24,9 +24,7 @@
     '[class*="ia-Form"]',
     '[class*="ia-Application"]',
     'form[action*="apply"]',
-    'div.ia-Questions',
-    'main',
-    'form'
+    'div.ia-Questions'
   ];
 
   const EXCLUDED_CONTAINER_SELECTORS = [
@@ -388,49 +386,93 @@
     const labelText = getElementLabelText(el);
     if (!labelText) return null;
 
-    // Check direct dictionary mappings
-    for (const mapping of FIELD_MAPPINGS) {
-      for (const key of mapping.keys) {
-        if (labelText.includes(key)) {
-          const val = getNestedValue(profile, mapping.path);
-          if (val) return { value: val, confidence: 0.95, keyMatched: key };
+    // Check direct dictionary mappings — split into specific compound keys (run before screening Q&A)
+    // and generic single-word keys (run after screening Q&A as fallback)
+    const SPECIFIC_CUTOFF = 18; // first 18 groups are compound/specific keys (through graduation year)
+    const escapeRx = (s) => String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const matchKeyWithBoundary = (text, key) => {
+      const k = String(key || '').toLowerCase().trim();
+      if (!k) return false;
+      const left = k.startsWith('.') ? '(?<![a-z0-9_])' : '(?<![a-z0-9_])';
+      const right = /[+#]$/.test(k) ? '(?![a-z_+#])' : '(?![a-z0-9_])';
+      return new RegExp(`${left}${escapeRx(k)}${right}`, 'i').test(text);
+    };
+
+    const isUnsafeGenericMatch = (text, key) => {
+      if (key === 'name' && /\b(?:reference'?s?|referee'?s?|father'?s?|mother'?s?|parent'?s?|spouse'?s?|husband'?s?|wife'?s?|guardian'?s?|manager'?s?|supervisor'?s?|boss'?s?|friend'?s?|colleague'?s?|emergency\s+contact|company|employer|organization|school|college|university|institution|institute|degree|course|project|product|file|domain|user|account|bank|branch|pet|middle|nick)\s+name\b/i.test(text)) {
+        return true;
+      }
+      if (key === 'notice' && /\b(?:privacy|legal|copyright|cookie|compliance|termination|policy)\s+notice\b/i.test(text)) {
+        return true;
+      }
+      if (key === 'state' && /\b(?:please\s+state|state\s+(?:your|the|why|how|any|whether|if)|united\s+states)\b/i.test(text)) {
+        return true;
+      }
+      if ((key === 'role' || key === 'position') && /\b(?:this|our|the|that|why\s+.*?\bthis|interested\s+in\s+this|about\s+this|for\s+this)\s+(?:role|position)\b/i.test(text)) {
+        return true;
+      }
+      if (key === 'title' && /\b(?:job\s+posting|project|article|book|document|thesis|paper)\s+title\b/i.test(text)) {
+        return true;
+      }
+      if (key === 'degree' && /\b360[\s-]*degree\b/i.test(text)) {
+        return true;
+      }
+      return false;
+    };
+
+    const tryMappings = (mappings) => {
+      for (const mapping of mappings) {
+        for (const key of mapping.keys) {
+          if (matchKeyWithBoundary(labelText, key) && !isUnsafeGenericMatch(labelText, key)) {
+            const val = getNestedValue(profile, mapping.path);
+            if (val) return { value: val, confidence: 0.95, keyMatched: key };
+          }
         }
       }
-    }
+      return null;
+    };
+
+    // Pass 1: Specific compound keys
+    const specificMatch = tryMappings(FIELD_MAPPINGS.slice(0, SPECIFIC_CUTOFF));
+    if (specificMatch) return specificMatch;
 
     // Special fallback for expected salary if only current salary is set in profile
     if (
-      (labelText.includes('expected salary') || labelText.includes('desired salary') || labelText.includes('expected ctc')) &&
+      /\b(?:expected|desired)\s+(?:salary|ctc)\b/i.test(labelText) &&
       profile.work?.currentRole?.currentSalary
     ) {
       return { value: profile.work.currentRole.currentSalary, confidence: 0.80, keyMatched: 'current salary fallback' };
     }
 
-    // Check screening Q&A bank
+    // Pass 2: Screening Q&A bank (takes precedence over generic single-word keys)
     if (profile.screening && Array.isArray(profile.screening)) {
-      const cleanLabelText = labelText.replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
-      const labelTokens = cleanLabelText.split(' ').filter(t => t.length > 2);
+      const cleanLabelText = labelText.replace(/[^a-z0-9+#. ]/g, ' ').replace(/\s+/g, ' ').trim();
+      const STOP_WORDS = new Set(['what', 'your', 'with', 'have', 'from', 'this', 'that', 'rate', 'how', 'are', 'you', 'the', 'for', 'and']);
 
       for (const item of profile.screening) {
         if (!item.keywords || !item.answer) continue;
         const keywords = item.keywords.toLowerCase().split(/[,/|]/).map(k => k.trim());
         for (const rawKw of keywords) {
-          const kw = rawKw.replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
-          if (!kw) continue;
+          const kw = rawKw.replace(/[^a-z0-9+#. ]/g, ' ').replace(/\s+/g, ' ').trim();
+          if (!kw || kw.length < 2) continue;
 
-          // 1. Direct phrase containment
-          if (cleanLabelText.includes(kw) || labelText.includes(kw) || (cleanLabelText.length >= 4 && kw.includes(cleanLabelText))) {
+          // 1. Boundary-safe phrase match (prevents "c" matching "excel", "date" matching "start date", etc.)
+          if (matchKeyWithBoundary(cleanLabelText, kw) || matchKeyWithBoundary(labelText, rawKw)) {
             return { value: item.answer, confidence: 0.95, keyMatched: kw };
           }
 
-          // 2. Token overlap matching for multi-word questions (e.g. "sql proficiency" in "how would you rate your sql proficiency")
-          const kwTokens = kw.split(' ').filter(t => t.length > 2 && !['what', 'your', 'with', 'have', 'from', 'this', 'that', 'rate', 'how', 'are', 'you'].includes(t));
-          if (kwTokens.length > 0 && kwTokens.every(tok => cleanLabelText.includes(tok) || labelText.includes(tok))) {
+          // 2. Token overlap matching for multi-word questions with boundary checks
+          const kwTokens = kw.split(' ').filter(t => t.length > 2 && !STOP_WORDS.has(t));
+          if (kwTokens.length >= 2 && kwTokens.every(tok => matchKeyWithBoundary(cleanLabelText, tok))) {
             return { value: item.answer, confidence: 0.90, keyMatched: kw };
           }
         }
       }
     }
+
+    // Pass 3: Generic single-word fallback keys
+    const genericMatch = tryMappings(FIELD_MAPPINGS.slice(SPECIFIC_CUTOFF));
+    if (genericMatch) return genericMatch;
 
     return null;
   }
@@ -486,8 +528,8 @@
    */
   function isIndeedPage(hostname) {
     if (!hostname) return false;
-    const host = String(hostname).toLowerCase().trim();
-    return host === 'indeed.com' || host.endsWith('.indeed.com') || host.includes('indeed.com');
+    const host = String(hostname).toLowerCase().trim().replace(/\.$/, '');
+    return host === 'indeed.com' || host.endsWith('.indeed.com');
   }
 
   /**

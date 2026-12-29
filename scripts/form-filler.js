@@ -17,9 +17,35 @@
   let currentCompany = 'Unknown Company';
   let lastSubmitClickAt = 0;
   let lastUserActivityAt = Date.now();
+  let lastReportedProgressKey = '';
+  let lastObservedApplyKey = '';
   let consecutiveStuckPolls = 0;
   let postSubmitWatchTimer = null;
   const originalDocumentTitle = document.title || 'Indeed Job Application';
+
+  function resetApplicationStateIfChanged(sessionKey, title, company) {
+    if (!sessionKey) return;
+    const isRealTitle = Boolean(title && title !== 'Unknown Role');
+    const isRealCompany = Boolean(company && company !== 'Unknown Company');
+    const prevParts = lastObservedApplyKey ? lastObservedApplyKey.split('|') : [];
+    const prevSession = prevParts[0] || '';
+    const prevTitle = prevParts[1] || '';
+    const sessionChanged = Boolean(prevSession && prevSession !== sessionKey);
+    const titleChanged = Boolean(prevTitle && prevTitle !== 'Unknown Role' && isRealTitle && prevTitle !== title);
+    if (sessionChanged || titleChanged) {
+      hasReportedApplication = false;
+      hasReportedStuck = false;
+      hasNotifiedAuth = false;
+      lastReportedProgressKey = '';
+      if (sessionChanged) {
+        currentJobTitle = isRealTitle ? title : 'Unknown Role';
+        currentCompany = isRealCompany ? company : 'Unknown Company';
+      }
+      consecutiveStuckPolls = 0;
+    }
+    const storedTitle = isRealTitle ? title : (sessionChanged ? 'Unknown Role' : (prevTitle || 'Unknown Role'));
+    lastObservedApplyKey = `${sessionKey}|${storedTitle}`;
+  }
 
   function getApplySessionKey() {
     try {
@@ -55,8 +81,8 @@
       return Boolean(document.querySelector('[data-testid="ia-container"], #ia-container, [data-testid="ia-SuccessView"], .ia-SuccessView, [data-testid="ia-Confirmation"], .ia-Confirmation'));
     }
     if (container.matches) {
-      return container.matches('[data-testid="ia-container"], #ia-container, [data-testid="ia-modal"], [data-testid="ia-JobApplication"], [data-testid*="smartapply"], .ia-BasePage, .ia-Container, .ia-SuccessView, .ia-Confirmation') ||
-        Boolean(container.querySelector('.ia-Questions-item, [data-testid*="ia-"], [data-testid="ia-SuccessView"], [data-testid="ia-Confirmation"]'));
+      return container.matches('[data-testid="ia-container"], #ia-container, [data-testid="ia-modal"], [data-testid="ia-JobApplication"], [data-testid*="smartapply"], .ia-BasePage, .ia-Container, .ia-SuccessView, .ia-Confirmation, .ia-Questions, form[action*="apply"]') ||
+        Boolean(container.querySelector('.ia-Questions-item, [data-testid*="ia-"], [data-testid="ia-SuccessView"], [data-testid="ia-Confirmation"], form[action*="apply"]'));
     }
     return false;
   }
@@ -90,7 +116,12 @@
   chrome.storage.onChanged.addListener((changes, namespace) => {
     if (namespace === 'local') {
       if (changes.userProfile) {
-        activeProfile = changes.userProfile.newValue;
+        const prevSettings = activeProfile?.autoApplierSettings;
+        const nextProf = changes.userProfile.newValue ? { ...changes.userProfile.newValue } : null;
+        if (nextProf && !nextProf.autoApplierSettings && prevSettings) {
+          nextProf.autoApplierSettings = prevSettings;
+        }
+        activeProfile = nextProf;
       }
       if (changes.autoApplierSettings && activeProfile) {
         activeProfile.autoApplierSettings = changes.autoApplierSettings.newValue;
@@ -251,10 +282,17 @@
     if (valStr.includes('immediate') || valStr.includes('0 day') || valStr.includes('now') || !preferredValue) {
       targetDate = now;
     } else {
-      const numMatch = valStr.match(/\d+/);
-      if (numMatch) {
-        const days = parseInt(numMatch[0], 10);
-        if (days > 0 && days <= 90) {
+      const unitMatch = valStr.match(/(\d+)\s*(months?|mos?|weeks?|wks?|days?)?/i);
+      if (unitMatch) {
+        const amount = parseInt(unitMatch[1], 10);
+        const unit = (unitMatch[2] || 'day').toLowerCase();
+        let days = amount;
+        if (unit.startsWith('month') || unit.startsWith('mo')) {
+          days = amount * 30;
+        } else if (unit.startsWith('week') || unit.startsWith('wk')) {
+          days = amount * 7;
+        }
+        if (days > 0 && days <= 365) {
           targetDate = new Date(now.getTime() + days * 24 * 60 * 60 * 1000);
         }
       }
@@ -360,8 +398,10 @@
       if (radios.length === 0 || radios.some(r => r.checked)) return;
 
       let questionText = '';
-      const header = group.querySelector('legend, h1, h2, h3, h4, [class*="label"], [class*="title"], p, span');
-      if (header) questionText = header.textContent.toLowerCase().trim();
+      const header = group.querySelector('legend, [class*="question" i]:not([class*="error" i]), h1, h2, h3, h4, [class*="label" i]:not([class*="error" i]), [class*="title" i]');
+      if (header && !window.SpeedFillMatcher?.isErrorOrAlertElement?.(header)) {
+        questionText = header.textContent.toLowerCase().trim();
+      }
 
       let targetRadio = null;
 
@@ -369,29 +409,37 @@
       if (window.SpeedFillMatcher?.isOfficeOrCommuteQuestion(questionText)) {
         targetRadio = radios.find(r => {
           const txt = getRadioLabelText(r, group);
-          return txt.includes('yes') || txt.includes('relocate') || txt.includes('commute');
+          return txt && (txt.includes('yes') || txt.includes('relocate') || txt.includes('commute'));
         });
       }
 
-      // 2. City / Location
+      // 2. City / Location (compare primary city name and aliases, not full "City, State" string)
       if (!targetRadio && (questionText.includes('located in') || questionText.includes('live in') || questionText.includes('based in'))) {
-        const matchesCity = userCity ? questionText.includes(userCity) : false;
+        const primaryCity = userCity ? userCity.split(',')[0].trim() : '';
+        const cityAliases = primaryCity ? [primaryCity] : [];
+        if (primaryCity === 'bangalore' || primaryCity === 'bengaluru') cityAliases.push('bangalore', 'bengaluru');
+        if (['delhi', 'ncr', 'gurgaon', 'gurugram', 'noida'].includes(primaryCity)) {
+          cityAliases.push('delhi', 'ncr', 'gurgaon', 'gurugram', 'noida');
+        }
+        const matchesCity = cityAliases.some(alias => alias && questionText.includes(alias));
         targetRadio = radios.find(r => {
           const txt = getRadioLabelText(r, group);
-          return matchesCity ? txt.includes('yes') : txt.includes('no');
+          if (!txt) return false;
+          return matchesCity ? /\byes\b/.test(txt) : /\bno\b/.test(txt);
         });
       }
 
-      // 3. Screening QA Bank keywords
+      // 3. Screening QA Bank keywords (word-boundary safe, non-empty radio label guard)
       if (!targetRadio && prof.screening && Array.isArray(prof.screening)) {
         for (const item of prof.screening) {
           if (!item.keywords || !item.answer) continue;
-          const kws = item.keywords.toLowerCase().split(/[,/|]/).map(k => k.trim());
-          if (kws.some(kw => kw && questionText.includes(kw))) {
-            const ansLower = item.answer.toLowerCase();
+          const kws = item.keywords.toLowerCase().split(/[,/|]/).map(k => k.trim()).filter(k => k.length >= 2);
+          if (kws.some(kw => questionText.includes(kw))) {
+            const ansLower = item.answer.toLowerCase().trim();
             targetRadio = radios.find(r => {
-              const txt = getRadioLabelText(r, group);
-              return txt.includes(ansLower) || ansLower.includes(txt);
+              const txt = getRadioLabelText(r, group).trim();
+              if (!txt || !ansLower) return false;
+              return txt === ansLower || (ansLower.length >= 2 && txt.includes(ansLower)) || (txt.length >= 2 && ansLower.includes(txt));
             });
             if (targetRadio) break;
           }
@@ -401,7 +449,7 @@
       // 4. Default yes / no fallback for eligibility
       if (!targetRadio) {
         if (questionText.includes('authorized') || questionText.includes('eligible') || questionText.includes('background check') || questionText.includes('18 years')) {
-          targetRadio = radios.find(r => getRadioLabelText(r, group).includes('yes'));
+          targetRadio = radios.find(r => /\byes\b/.test(getRadioLabelText(r, group)));
         }
       }
 
@@ -462,7 +510,14 @@
         questionText = header.textContent.toLowerCase().trim();
       }
 
-      // 1. Shift Availability / Schedule Questions
+      // 1. Shift Availability / Schedule Questions (respect blacklisted shifts like "night shift")
+      const hasExplicitBlacklist = prof?.autoApplierSettings?.blacklistKeywords !== undefined && prof?.autoApplierSettings?.blacklistKeywords !== null;
+      const blacklistStr = hasExplicitBlacklist
+        ? String(prof.autoApplierSettings.blacklistKeywords).toLowerCase()
+        : 'intern, unpaid, bpo, telecaller, faculty, teaching, night shift';
+      const blocksNightShift = /\bnight[\s-]*shifts?\b/.test(blacklistStr);
+      const isBlacklistedShiftLabel = (lbl) => blocksNightShift && /\b(?:night|overnight|graveyard)\b/.test(lbl);
+
       const isShiftQuestion = questionText.includes('shift') || questionText.includes('schedule') ||
                               questionText.includes('availability') || questionText.includes('hours') ||
                               checkboxes.some(cb => getCheckboxLabelText(cb, group).includes('shift'));
@@ -472,12 +527,14 @@
         if (prof.screening && Array.isArray(prof.screening)) {
           for (const item of prof.screening) {
             if (!item.keywords || !item.answer) continue;
-            const kws = item.keywords.toLowerCase().split(/[,/|]/).map(k => k.trim());
-            if (kws.some(kw => kw && (questionText.includes(kw) || kw.includes('shift')))) {
-              const ansLower = item.answer.toLowerCase();
+            const kws = item.keywords.toLowerCase().split(/[,/|]/).map(k => k.trim()).filter(k => k.length >= 2);
+            if (kws.some(kw => questionText.includes(kw) || kw.includes('shift'))) {
+              const ansLower = item.answer.toLowerCase().trim();
+              const checkAllFlexible = /\b(?:any|all|flexible)\b/.test(ansLower) || (checkboxes.length === 1 && /\byes\b/.test(ansLower));
               checkboxes.forEach(cb => {
                 const label = getCheckboxLabelText(cb, group);
-                if (label && (ansLower.includes(label) || label.includes(ansLower) || ansLower.includes('yes') || ansLower.includes('any') || ansLower.includes('all') || ansLower.includes('flexible'))) {
+                if (!label || isBlacklistedShiftLabel(label)) return;
+                if (checkAllFlexible || (ansLower.length >= 2 && (ansLower.includes(label) || label.includes(ansLower)))) {
                   if (window.SpeedFillMatcher?.setNativeCheckboxRadio) {
                     window.SpeedFillMatcher.setNativeCheckboxRadio(cb, true);
                   } else {
@@ -495,7 +552,8 @@
         if (!matchedShift) {
           checkboxes.forEach(cb => {
             const label = getCheckboxLabelText(cb, group);
-            if (label.includes('shift') || label.includes('day') || label.includes('night') || label.includes('morning') || label.includes('rotating') || label.includes('flexible') || checkboxes.length === 1) {
+            if (!label || isBlacklistedShiftLabel(label)) return;
+            if (label.includes('day') || label.includes('morning') || label.includes('general') || label.includes('flexible') || label.includes('rotating') || checkboxes.length === 1) {
               if (window.SpeedFillMatcher?.setNativeCheckboxRadio) {
                 window.SpeedFillMatcher.setNativeCheckboxRadio(cb, true);
               } else {
@@ -507,19 +565,22 @@
           });
 
           if (!matchedShift && checkboxes.length > 0) {
-            const firstCb = checkboxes[0];
-            if (window.SpeedFillMatcher?.setNativeCheckboxRadio) {
-              window.SpeedFillMatcher.setNativeCheckboxRadio(firstCb, true);
-            } else {
-              firstCb.click();
+            const safeCb = checkboxes.find(cb => !isBlacklistedShiftLabel(getCheckboxLabelText(cb, group)));
+            if (safeCb) {
+              if (window.SpeedFillMatcher?.setNativeCheckboxRadio) {
+                window.SpeedFillMatcher.setNativeCheckboxRadio(safeCb, true);
+              } else {
+                safeCb.click();
+              }
+              count++;
             }
-            count++;
           }
         }
         return;
       }
 
-      // 2. Agreements, Declarations, Consents, Terms
+      // 2. Agreements, Declarations, Consents, Terms (never auto-check opt-outs, marketing, or do-not-contact boxes)
+      const isOptOutOrMarketing = (txt) => /\b(?:do\s+not|don'?t|opt[\s-]?out|unsubscribe|marketing|promotional|newsletter|sms|text\s+message|whatsapp|contact\s+my\s+current\s+employer|not\s+to\s+be\s+contacted)\b/i.test(txt);
       const isAgreement = questionText.includes('agree') || questionText.includes('acknowledge') ||
                           questionText.includes('consent') || questionText.includes('certif') ||
                           questionText.includes('confirm') || questionText.includes('declaration') ||
@@ -530,6 +591,8 @@
 
       if (isAgreement) {
         checkboxes.forEach(cb => {
+          const l = getCheckboxLabelText(cb, group);
+          if (isOptOutOrMarketing(l) || isOptOutOrMarketing(questionText)) return;
           if (window.SpeedFillMatcher?.setNativeCheckboxRadio) {
             window.SpeedFillMatcher.setNativeCheckboxRadio(cb, true);
           } else {
@@ -540,17 +603,19 @@
         return;
       }
 
-      // 3. Screening QA Bank keywords
+      // 3. Screening QA Bank keywords (never blindly check all checkboxes on generic "yes")
       if (prof.screening && Array.isArray(prof.screening)) {
         let matched = false;
         for (const item of prof.screening) {
           if (!item.keywords || !item.answer) continue;
-          const kws = item.keywords.toLowerCase().split(/[,/|]/).map(k => k.trim());
-          if (kws.some(kw => kw && questionText.includes(kw))) {
-            const ansLower = item.answer.toLowerCase();
+          const kws = item.keywords.toLowerCase().split(/[,/|]/).map(k => k.trim()).filter(k => k.length >= 2);
+          if (kws.some(kw => questionText.includes(kw))) {
+            const ansLower = item.answer.toLowerCase().trim();
+            const singleYes = checkboxes.length === 1 && /\byes\b/.test(ansLower);
             checkboxes.forEach(cb => {
               const label = getCheckboxLabelText(cb, group);
-              if (label && (ansLower.includes(label) || label.includes(ansLower) || ansLower.includes('yes'))) {
+              if (!label || isOptOutOrMarketing(label)) return;
+              if (singleYes || (ansLower.length >= 2 && (ansLower.includes(label) || label.includes(ansLower)))) {
                 if (window.SpeedFillMatcher?.setNativeCheckboxRadio) {
                   window.SpeedFillMatcher.setNativeCheckboxRadio(cb, true);
                 } else {
@@ -610,7 +675,7 @@
    */
   function handleResumeStep(containerArg) {
     const appContainer = containerArg || window.SpeedFillMatcher?.getAppContainer() || document.querySelector('[data-testid="ia-container"], #ia-container, div[role="dialog"]');
-    if (!appContainer) return false;
+    if (!appContainer || !isApplyPageContext(appContainer)) return false;
 
     // 🚨 PHYSICAL GUARD: If there are radio buttons, checkboxes, text areas, or dropdowns, this is a Q&A page. Abort!
     const hasQAElements = appContainer.querySelector('input[type="radio"], input[type="checkbox"], textarea, select, .ia-Questions');
@@ -697,7 +762,26 @@
       unmatchedCount++;
     }
 
-    // 1. Standard Inputs
+    const isFieldRequired = (el, wrapper) => {
+      const container = wrapper || el?.closest?.('.ia-Questions-item, [class*="FormGroup"], fieldset, div[class*="Question"]') || null;
+      const hasError = Boolean(
+        container && (
+          container.querySelector?.('[class*="error" i], [role="alert" i]') ||
+          /\b(?:choose an option|to continue|answer this question|this field is required)\b/i.test(container.textContent || '')
+        )
+      );
+      if (hasError) return true;
+      if (el?.required || el?.getAttribute?.('aria-required') === 'true') return true;
+      if (container?.hasAttribute?.('aria-required') && container.getAttribute('aria-required') === 'true') return true;
+      if (container?.querySelector?.('[aria-required="true"]')) return true;
+      const labelText = (el ? (window.SpeedFillMatcher?.getElementLabelText?.(el) || '') : '') + ' ' + (container?.querySelector?.('legend, label, [class*="label" i], [class*="title" i]')?.textContent || '');
+      if (/\boptional\b/i.test(labelText)) return false;
+      if (labelText.includes('*') || /\brequired\b/i.test(labelText)) return true;
+      // If no explicit optional marker exists and element is inside an Indeed question item, treat conservatively as optional only if no required cue
+      return false;
+    };
+
+    // 1. Standard Inputs (only block auto-advance on required empty fields)
     const inputs = appContainer.querySelectorAll('input[type="text"], input[type="email"], input[type="tel"], input[type="number"], input:not([type]), textarea, select');
     inputs.forEach(el => {
       if ((el.offsetWidth === 0 && el.offsetHeight === 0) || el.disabled || el.readOnly) return;
@@ -707,7 +791,7 @@
       const valStr = el.value !== null && el.value !== undefined ? String(el.value) : '';
       const isValEmpty = isSelect ? (!el.value || el.value === '') : !valStr.trim();
 
-      if (isValEmpty) {
+      if (isValEmpty && isFieldRequired(el)) {
         unmatchedCount++;
         el.classList.add('speedfill-warning');
       } else {
@@ -720,7 +804,7 @@
     customDropdowns.forEach(dropdown => {
       if (dropdown.offsetWidth === 0 && dropdown.offsetHeight === 0) return;
       const text = (dropdown.textContent || '').toLowerCase().trim();
-      if (text.includes('select ') || text === 'select' || text.includes('choose ')) {
+      if ((text.includes('select ') || text === 'select' || text.includes('choose ')) && isFieldRequired(dropdown)) {
         unmatchedCount++;
         dropdown.classList.add('speedfill-warning');
       } else {
@@ -737,7 +821,7 @@
       if (radios.length > 0) {
         if (radios.some(r => window.SpeedFillMatcher?.isNonApplicationInput(r))) return;
 
-        if (!radios.some(r => r.checked)) {
+        if (!radios.some(r => r.checked) && (radios.some(r => r.required || r.getAttribute?.('aria-required') === 'true') || isFieldRequired(null, container))) {
           unmatchedCount++;
           container.classList.add('speedfill-warning');
         } else {
@@ -788,7 +872,7 @@
     clearTimeout(window._speedfillAdvanceTimer);
     window._speedfillAdvanceTimer = null;
     const appContainer = containerArg || window.SpeedFillMatcher?.getAppContainer() || document.querySelector('[data-testid="ia-container"], #ia-container, div[role="dialog"]');
-    if (!appContainer) return false;
+    if (!appContainer || !isApplyPageContext(appContainer)) return false;
 
     const buttons = Array.from(appContainer.querySelectorAll('button, a[role="button"], input[type="button"], input[type="submit"]'));
     const continueBtn = buttons.find(b => {
@@ -821,7 +905,12 @@
   function clickSubmitButton(containerArg) {
     if (Date.now() - lastSubmitClickAt < 4000) return false;
 
-    const buttons = Array.from(document.querySelectorAll('button, a[role="button"], input[type="submit"], div[role="button"]'));
+    const appContainer = containerArg || window.SpeedFillMatcher?.getAppContainer();
+    if (!isApplyPageContext(appContainer)) return false;
+    const searchRoot = isApplyWizardUrl() ? document : appContainer;
+    if (!searchRoot || typeof searchRoot.querySelectorAll !== 'function') return false;
+
+    const buttons = Array.from(searchRoot.querySelectorAll('button, a[role="button"], input[type="submit"], div[role="button"]'));
     const submitBtn = buttons.find(b => {
       if (b.offsetWidth === 0 && b.offsetHeight === 0) return false;
       if (window.SpeedFillMatcher?.isInsideExcludedContainer?.(b)) return false;
@@ -913,13 +1002,16 @@
     const finalJk = jk || pendingJob?.jk || '';
     const applyUrl = window.location.href.split('#')[0];
 
+    const fallbackOrigin = /^https?:\/\/[^/]*indeed\./i.test(window.location.href || '') && !isApplyWizardUrl()
+      ? window.location.origin
+      : 'https://in.indeed.com';
     const jobPayload = {
       jk: finalJk,
       title,
       company,
       location: pendingJob?.location || '',
       salary: pendingJob?.salary || '',
-      url: pendingJob?.url || (finalJk ? `https://in.indeed.com/viewjob?jk=${finalJk}` : applyUrl),
+      url: pendingJob?.url || (finalJk ? `${fallbackOrigin}/viewjob?jk=${finalJk}` : applyUrl),
       applyUrl
     };
 
@@ -932,8 +1024,24 @@
   }
 
   function checkCaptcha() {
-    const hasCaptchaEl = document.querySelector('iframe[src*="recaptcha"], iframe[title*="recaptcha"], .g-recaptcha, [class*="captcha"], [id*="captcha"]');
-    const bodyText = (document.body?.innerText || '');
+    if (!isApplyPageContext()) {
+      hasNotifiedCaptcha = false;
+      return false;
+    }
+
+    const captchaEls = Array.from(document.querySelectorAll('iframe[src*="recaptcha"], iframe[title*="recaptcha"], .g-recaptcha, [class*="captcha" i], [id*="captcha" i]'));
+    const hasCaptchaEl = captchaEls.some(el => {
+      if (el.offsetWidth === 0 && el.offsetHeight === 0) return false;
+      if (el.closest?.('#jobDescriptionText, .jobsearch-jobDescriptionText, #jobsearch-ViewjobPaneWrapper, .job_seen_beacon')) return false;
+      return true;
+    });
+
+    let bodyText = '';
+    if (document.body) {
+      const clone = document.body.cloneNode(true);
+      clone.querySelectorAll?.('#jobDescriptionText, .jobsearch-jobDescriptionText, #jobsearch-ViewjobPaneWrapper, .job_seen_beacon, script, style').forEach(el => el.remove());
+      bodyText = clone.innerText || clone.textContent || '';
+    }
     const hasCaptchaText = bodyText.includes("I'm not a robot") || bodyText.includes("Security Verification") || bodyText.includes("reCAPTCHA");
 
     if (hasCaptchaEl || hasCaptchaText) {
@@ -955,30 +1063,45 @@
    * Continuous monitor watching for reCAPTCHA resolution and submit button enablement
    */
   function monitorCaptchaAndSubmit(containerArg) {
+    if (!isApplyPageContext(containerArg)) {
+      if (window._captchaMonitorInterval) {
+        clearInterval(window._captchaMonitorInterval);
+        window._captchaMonitorInterval = null;
+      }
+      return;
+    }
+
     checkCaptcha();
 
     if (window._captchaMonitorInterval) clearInterval(window._captchaMonitorInterval);
+    let monitorTicks = 0;
 
     window._captchaMonitorInterval = setInterval(() => {
-      checkCaptcha();
+      monitorTicks++;
+      const appContainer = (containerArg && (!document.contains || document.contains(containerArg)))
+        ? containerArg
+        : (window.SpeedFillMatcher?.getAppContainer() || document.querySelector('[data-testid="ia-container"], #ia-container, div[role="dialog"]'));
+      if (!appContainer || !isApplyPageContext(appContainer)) {
+        clearInterval(window._captchaMonitorInterval);
+        window._captchaMonitorInterval = null;
+        return;
+      }
 
-      const appContainer = containerArg || window.SpeedFillMatcher?.getAppContainer() || document.querySelector('[data-testid="ia-container"], #ia-container, div[role="dialog"]');
-      if (!appContainer) return;
+      // Check CAPTCHA every ~1.5s inside the 150ms interval to avoid cloning large DOMs on every tick
+      if (monitorTicks % 10 === 0 && checkCaptcha()) return;
+      if (hasNotifiedCaptcha) return;
 
       const autoSubmit = activeProfile?.autoApplierSettings?.autoSubmit !== false;
       if (autoSubmit) {
-        // Try to submit FIRST. If Indeed enabled the submit button, application is ready.
+        // Enforce pause guards BEFORE clicking submit if pauseOnUnmatchedFields is enabled
+        const pauseOnUnmatched = activeProfile?.autoApplierSettings?.pauseOnUnmatchedFields !== false;
+        if (pauseOnUnmatched && checkUnmatchedUnfilledFields(appContainer) > 0) {
+          return;
+        }
         const submitted = clickSubmitButton(appContainer);
         if (submitted) {
           clearInterval(window._captchaMonitorInterval);
-          return;
-        }
-
-        // Enforce pause guards for intermediate steps if pauseOnUnmatchedFields is enabled
-        const pauseOnUnmatched = activeProfile?.autoApplierSettings?.pauseOnUnmatchedFields !== false;
-        if (pauseOnUnmatched) {
-          const unmatched = checkUnmatchedUnfilledFields(appContainer);
-          if (unmatched > 0) return;
+          window._captchaMonitorInterval = null;
         }
       }
     }, 150);
@@ -1105,6 +1228,12 @@
       if (inputEl && inputEl.type === 'radio') {
         const selected = container.querySelector('input[type="radio"]:checked');
         answerText = selected ? getRadioLabelText(selected, container) : '';
+      } else if (inputEl && inputEl.type === 'checkbox') {
+        const checked = Array.from(container.querySelectorAll('input[type="checkbox"]:checked'));
+        answerText = checked.map(cb => getCheckboxLabelText(cb, container)).filter(Boolean).join(', ');
+      } else if (targetInput && targetInput.tagName === 'SELECT') {
+        const opt = targetInput.options?.[targetInput.selectedIndex];
+        answerText = (opt?.text || targetInput.value || '').trim();
       } else {
         answerText = targetInput.value;
       }
@@ -1115,12 +1244,15 @@
         return;
       }
 
-      chrome.storage.local.get(['userProfile'], (res) => {
-        const p = res?.userProfile || activeProfile || {};
-        if (!p.screening) p.screening = [];
-        p.screening.push({ keywords: questionText, answer: answerText });
+      chrome.storage.local.get(['userProfile', 'autoApplierSettings'], (res) => {
+        const p = res?.userProfile ? { ...res.userProfile } : (activeProfile ? { ...activeProfile } : {});
+        if (!Array.isArray(p.screening)) p.screening = [];
+        p.screening = [...p.screening, { keywords: questionText, answer: answerText }];
         chrome.storage.local.set({ userProfile: p }, () => {
-          activeProfile = p;
+          activeProfile = {
+            ...p,
+            autoApplierSettings: p.autoApplierSettings || res?.autoApplierSettings || activeProfile?.autoApplierSettings
+          };
           btn.innerHTML = '✅ Saved!';
           btn.classList.add('saved');
           btn.disabled = true;
@@ -1238,13 +1370,18 @@
     }
 
     const prof = activeProfile;
-    if (!container || !prof) return 0;
-
-    if (isApplyWizardUrl() || window !== window.top) {
-      sendRuntimeMessageSafe({ action: 'APPLICATION_PROGRESS', status: 'in_progress' });
-    }
+    if (!container || !prof || !isApplyPageContext(container)) return 0;
 
     extractJobDetailsEarly(container);
+    resetApplicationStateIfChanged(getApplySessionKey(), currentJobTitle, currentCompany);
+
+    if (isApplyWizardUrl() || window !== window.top) {
+      const progressKey = `${window.location.href.split('#')[0]}|${getApplySessionKey()}`;
+      if (progressKey !== lastReportedProgressKey) {
+        lastReportedProgressKey = progressKey;
+        sendRuntimeMessageSafe({ action: 'APPLICATION_PROGRESS', status: 'in_progress' });
+      }
+    }
 
     // 1. Resume step detection & auto-advance
     const handledResume = handleResumeStep(container);
@@ -1323,6 +1460,9 @@
 
     if (filledCount > 0) {
       console.log(`[Indeed Auto-Applier] Auto-filled ${filledCount} field(s).`);
+      if (isApplyWizardUrl() || window !== window.top) {
+        sendRuntimeMessageSafe({ action: 'APPLICATION_PROGRESS', status: 'in_progress' });
+      }
     }
 
     // Attach interactive auto-advance listeners and Save buttons
@@ -1333,9 +1473,17 @@
     const runUnmatchedCheck = () => {
       const unmatchedCount = checkUnmatchedUnfilledFields(container);
 
-      // Check for submit button
-      if (activeProfile?.autoApplierSettings?.autoSubmit !== false) {
-        setTimeout(() => clickSubmitButton(container), stepDelay);
+      // Check for submit button (respect pauseOnUnmatchedFields and CAPTCHA state)
+      const autoSubmit = activeProfile?.autoApplierSettings?.autoSubmit !== false;
+      const pauseOnUnmatched = activeProfile?.autoApplierSettings?.pauseOnUnmatchedFields !== false;
+      if (autoSubmit) {
+        if ((!pauseOnUnmatched || unmatchedCount === 0) && !checkCaptcha()) {
+          setTimeout(() => {
+            if (!checkCaptcha() && (!pauseOnUnmatched || checkUnmatchedUnfilledFields(container) === 0)) {
+              clickSubmitButton(container);
+            }
+          }, stepDelay);
+        }
         monitorCaptchaAndSubmit(container);
       }
 
@@ -1393,13 +1541,18 @@
       return { handled: true, action: 'submitted', filled };
     }
 
-    const submitClicked = clickSubmitButton(container);
-    if (submitClicked) {
-      await new Promise(r => setTimeout(r, 1500));
-      if (isApplicationSubmitted(container)) {
-        await reportApplicationSubmitted();
+    const effSettings = settings || prof?.autoApplierSettings || activeProfile?.autoApplierSettings || {};
+    const autoSubmit = effSettings.autoSubmit !== false;
+    const pauseOnUnmatched = effSettings.pauseOnUnmatchedFields !== false;
+    if (autoSubmit && (!pauseOnUnmatched || checkUnmatchedUnfilledFields(container) === 0) && !checkCaptcha()) {
+      const submitClicked = clickSubmitButton(container);
+      if (submitClicked) {
+        await new Promise(r => setTimeout(r, 1500));
+        if (isApplicationSubmitted(container)) {
+          await reportApplicationSubmitted();
+        }
+        return { handled: true, action: 'submitted', filled };
       }
-      return { handled: true, action: 'submitted', filled };
     }
 
     const advanced = clickContinueButton(container);
@@ -1572,12 +1725,16 @@
     monitorCaptchaAndSubmit();
   });
 
-  window.IndeedAutoFormFiller = {
+  const api = {
     fillCurrentStep: fillCurrentForm,
     fillCurrentForm,
     advanceOrSubmit: async (container) => {
-      const submitted = clickSubmitButton(container);
-      if (submitted) return { action: 'submitted' };
+      const autoSubmit = activeProfile?.autoApplierSettings?.autoSubmit !== false;
+      const pauseOnUnmatched = activeProfile?.autoApplierSettings?.pauseOnUnmatchedFields !== false;
+      if (autoSubmit && (!pauseOnUnmatched || checkUnmatchedUnfilledFields(container) === 0) && !checkCaptcha()) {
+        const submitted = clickSubmitButton(container);
+        if (submitted) return { action: 'submitted' };
+      }
       const advanced = clickContinueButton(container);
       if (advanced) return { action: 'advanced' };
       return { action: 'none' };
@@ -1585,11 +1742,21 @@
     clickContinueButton,
     clickSubmitButton,
     handleStepFillAndAdvance,
+    handleRadioGroups,
+    handleCheckboxGroups,
+    checkUnmatchedUnfilledFields,
+    getValidDateForInput,
     checkCaptcha,
     isApplicationSubmitted,
+    isApplyPageContext,
     closeModal,
     loadProfile
   };
+
+  window.IndeedAutoFormFiller = api;
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = api;
+  }
 
   console.log('[Indeed Auto-Applier] Autonomous Form Filler engine loaded.');
 })();

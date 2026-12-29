@@ -257,6 +257,92 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return true;
   }
 
+  if (request.action === 'DELETE_SAVED_JOB' && request.job) {
+    enqueueStorageOp(async () => {
+      const data = await chrome.storage.local.get(['savedJobs']);
+      const saved = data.savedJobs || [];
+      const target = request.job;
+      const idx = saved.findIndex(j => {
+        if (target.savedAt && j.savedAt === target.savedAt && j.title === target.title) return true;
+        if (isRealJobKey(target.jk) && isRealJobKey(j.jk)) return j.jk === target.jk;
+        if (target.url && j.url && j.url === target.url) return true;
+        return j.title === target.title && j.company === target.company && j.savedAt === target.savedAt;
+      });
+      if (idx !== -1) {
+        saved.splice(idx, 1);
+        await chrome.storage.local.set({ savedJobs: saved });
+      }
+      return { success: true, savedJobs: saved };
+    })
+      .then(res => sendResponse(res))
+      .catch(err => sendResponse({ success: false, error: err.message }));
+    return true;
+  }
+
+  if (request.action === 'DELETE_APPLIED_JOB' && request.job) {
+    enqueueStorageOp(async () => {
+      const data = await chrome.storage.local.get(['appliedJobs']);
+      const applied = data.appliedJobs || [];
+      const target = request.job;
+      const idx = applied.findIndex(j => {
+        if (target.appliedAt && j.appliedAt === target.appliedAt && j.title === target.title) return true;
+        if (isRealJobKey(target.jk) && isRealJobKey(j.jk)) return j.jk === target.jk;
+        if (target.url && j.url && j.url === target.url) return true;
+        return j.title === target.title && j.company === target.company && j.appliedAt === target.appliedAt;
+      });
+      if (idx !== -1) {
+        applied.splice(idx, 1);
+        await chrome.storage.local.set({ appliedJobs: applied });
+      }
+      return { success: true, appliedJobs: applied };
+    })
+      .then(res => sendResponse(res))
+      .catch(err => sendResponse({ success: false, error: err.message }));
+    return true;
+  }
+
+  if (request.action === 'DELETE_QA_RULE' && request.rule) {
+    enqueueStorageOp(async () => {
+      const data = await chrome.storage.local.get(['userProfile']);
+      const prof = data.userProfile || {};
+      const screening = Array.isArray(prof.screening) ? [...prof.screening] : [];
+      const idx = screening.findIndex(item => item.keywords === request.rule.keywords && item.answer === request.rule.answer);
+      if (idx !== -1) {
+        screening.splice(idx, 1);
+        prof.screening = screening;
+        await chrome.storage.local.set({ userProfile: prof });
+      }
+      return { success: true, screening };
+    })
+      .then(res => sendResponse(res))
+      .catch(err => sendResponse({ success: false, error: err.message }));
+    return true;
+  }
+
+  if (request.action === 'UPSERT_QA_RULE' && request.rule) {
+    enqueueStorageOp(async () => {
+      const data = await chrome.storage.local.get(['userProfile']);
+      const prof = data.userProfile || {};
+      const screening = Array.isArray(prof.screening) ? [...prof.screening] : [];
+      if (request.original) {
+        const idx = screening.findIndex(item => item.keywords === request.original.keywords && item.answer === request.original.answer);
+        if (idx !== -1) {
+          screening[idx] = { keywords: request.rule.keywords, answer: request.rule.answer };
+        } else {
+          screening.push({ keywords: request.rule.keywords, answer: request.rule.answer });
+        }
+      } else {
+        screening.push({ keywords: request.rule.keywords, answer: request.rule.answer });
+      }
+      prof.screening = screening;
+      await chrome.storage.local.set({ userProfile: prof });
+      return { success: true, screening };
+    })
+      .then(res => sendResponse(res))
+      .catch(err => sendResponse({ success: false, error: err.message }));
+    return true;
+  }
+
   if (request.action === 'JOB_APPLIED' && request.job) {
     handleJobApplied(request.job, sender)
       .then(res => sendResponse(res))
@@ -517,19 +603,23 @@ async function handleStartAutoApply(customSettings) {
   const query = encodeURIComponent(rawQuery);
   const loc = encodeURIComponent(settings.targetLocation || profile.work?.targetRole?.targetLocation || 'India');
 
-  // Date posted filter: 'fromage=1' for Last 24 hours, sorted by date (newest first)
-  let searchUrl = `https://in.indeed.com/jobs?q=${query}&l=${loc}&fromage=1&sort=date`;
+  // Date posted filter from settings (default: '24h' -> fromage=1), sorted by date (newest first)
+  const dateFilterMap = { '24h': '1', '3d': '3', '7d': '7', '14d': '14', '30d': '30' };
+  const fromageVal = settings.dateFilter === 'all' ? '' : (dateFilterMap[settings.dateFilter] || '1');
+  let searchUrl = `https://in.indeed.com/jobs?q=${query}&l=${loc}${fromageVal ? `&fromage=${fromageVal}` : ''}&sort=date`;
 
-  // 1. Find target tab: prioritize currently active tab if on Indeed, then any existing Indeed tab
+  // 1. Find target tab: prioritize active Indeed search/job tab, never hijack apply wizard/auth/redirect tabs
+  const isSafeCrawlerCandidate = (tab) => {
+    const u = tab?.url || '';
+    return Boolean(u && /^https?:\/\/(?:[^/]+\.)?indeed\.(?:com|co\.[a-z]{2})\//i.test(u) && !isApplyWizardOrAuthUrl(u) && !isExternalRedirectUrl(u));
+  };
   const activeTabs = await chrome.tabs.query({ active: true, currentWindow: true });
   let targetTab = null;
-  if (activeTabs.length > 0 && activeTabs[0].url && activeTabs[0].url.includes('indeed.com')) {
+  if (activeTabs.length > 0 && isSafeCrawlerCandidate(activeTabs[0])) {
     targetTab = activeTabs[0];
   } else {
     const existingTabs = await chrome.tabs.query({ url: ['https://*.indeed.com/*', 'https://indeed.com/*'] });
-    if (existingTabs.length > 0) {
-      targetTab = existingTabs[0];
-    }
+    targetTab = existingTabs.find(isSafeCrawlerCandidate) || null;
   }
 
   let createdNewTab = false;

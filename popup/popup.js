@@ -51,6 +51,33 @@ document.addEventListener('DOMContentLoaded', async () => {
     return /^https?:\/\//i.test(String(url || '').trim());
   }
 
+  function escapeCsvCell(val) {
+    let str = String(val ?? '');
+    if (/^[=+\-@\t\r]/.test(str)) {
+      str = `'${str}`;
+    }
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+
+  function clampNumber(raw, min, max, fallback) {
+    const n = Number(raw);
+    if (raw === '' || raw === null || raw === undefined || !Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, n));
+  }
+
+  function sendMessageBg(payload) {
+    return new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage(payload, (resp) => {
+          if (chrome.runtime.lastError) resolve(null);
+          else resolve(resp || null);
+        });
+      } catch (_) {
+        resolve(null);
+      }
+    });
+  }
+
   function syncExternalControlsState() {
     const easyOnly = Boolean(ruleEasyApplyOnly?.checked);
     const verifyEnabled = Boolean(ruleVerifyExternal?.checked);
@@ -176,7 +203,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     const settings = Object.assign({}, profile.autoApplierSettings || {}, data.autoApplierSettings || {});
 
     ruleQuery.value = settings.targetJobQuery || profile.work?.targetRole?.jobTitle || 'Data Analyst';
-    ruleLocation.value = settings.targetLocation || profile.work?.targetRole?.targetLocation || 'City, State';
+    ruleLocation.value = (settings.targetLocation !== undefined && settings.targetLocation !== null)
+      ? settings.targetLocation
+      : (profile.work?.targetRole?.targetLocation || '');
     ruleExp.value = settings.userYearsExp !== undefined ? settings.userYearsExp : 1;
     ruleSalary.value = settings.minMonthlySalary !== undefined ? settings.minMonthlySalary : 25000;
     ruleUnlistedExp.value = settings.unlistedExpAction || 'apply';
@@ -331,10 +360,17 @@ document.addEventListener('DOMContentLoaded', async () => {
       });
 
       card.querySelector('.btn-delete-job').addEventListener('click', async () => {
-        const origIdx = jobs.indexOf(job);
-        if (origIdx !== -1) jobs.splice(origIdx, 1);
-        await chrome.storage.local.set({ savedJobs: jobs });
-        renderSavedJobs(jobs);
+        const resp = await sendMessageBg({ action: 'DELETE_SAVED_JOB', job });
+        if (resp?.success) {
+          renderSavedJobs(resp.savedJobs || []);
+        } else {
+          const fresh = await chrome.storage.local.get(['savedJobs']);
+          const freshList = fresh.savedJobs || [];
+          const idx = freshList.findIndex(j => (job.savedAt && j.savedAt === job.savedAt && j.title === job.title) || (job.jk && j.jk === job.jk));
+          if (idx !== -1) freshList.splice(idx, 1);
+          await chrome.storage.local.set({ savedJobs: freshList });
+          renderSavedJobs(freshList);
+        }
       });
 
       savedJobsContainer.appendChild(card);
@@ -389,10 +425,17 @@ document.addEventListener('DOMContentLoaded', async () => {
       });
 
       card.querySelector('.btn-delete-job').addEventListener('click', async () => {
-        const origIdx = jobs.indexOf(job);
-        if (origIdx !== -1) jobs.splice(origIdx, 1);
-        await chrome.storage.local.set({ appliedJobs: jobs });
-        renderAppliedJobs(jobs);
+        const resp = await sendMessageBg({ action: 'DELETE_APPLIED_JOB', job });
+        if (resp?.success) {
+          renderAppliedJobs(resp.appliedJobs || []);
+        } else {
+          const fresh = await chrome.storage.local.get(['appliedJobs']);
+          const freshList = fresh.appliedJobs || [];
+          const idx = freshList.findIndex(j => (job.appliedAt && j.appliedAt === job.appliedAt && j.title === job.title) || (job.jk && j.jk === job.jk));
+          if (idx !== -1) freshList.splice(idx, 1);
+          await chrome.storage.local.set({ appliedJobs: freshList });
+          renderAppliedJobs(freshList);
+        }
       });
 
       appliedJobsContainer.appendChild(card);
@@ -417,10 +460,9 @@ document.addEventListener('DOMContentLoaded', async () => {
       return;
     }
 
-    let csv = 'Title,Company,Location,Salary,Reason,SavedAt,URL\n';
+    let csv = 'Title,Company,Location,Salary,Reason,ExternalVerified,SavedAt,URL,IndeedURL\n';
     jobs.forEach(j => {
-      const escape = (val) => `"${String(val || '').replace(/"/g, '""')}"`;
-      csv += `${escape(j.title)},${escape(j.company)},${escape(j.location)},${escape(j.salary)},${escape(j.reason)},${escape(j.savedAt)},${escape(j.url)}\n`;
+      csv += `${escapeCsvCell(j.title)},${escapeCsvCell(j.company)},${escapeCsvCell(j.location)},${escapeCsvCell(j.salary)},${escapeCsvCell(j.reason)},${escapeCsvCell(j.externalVerified === true ? 'Yes' : (j.externalVerified === false ? 'No' : ''))},${escapeCsvCell(j.savedAt)},${escapeCsvCell(j.url)},${escapeCsvCell(j.indeedUrl || '')}\n`;
     });
 
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
@@ -442,8 +484,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     let csv = 'Title,Company,Location,Salary,AppliedAt,URL\n';
     jobs.forEach(j => {
-      const escape = (val) => `"${String(val || '').replace(/"/g, '""')}"`;
-      csv += `${escape(j.title)},${escape(j.company)},${escape(j.location)},${escape(j.salary)},${escape(j.appliedAt)},${escape(j.url)}\n`;
+      csv += `${escapeCsvCell(j.title)},${escapeCsvCell(j.company)},${escapeCsvCell(j.location)},${escapeCsvCell(j.salary)},${escapeCsvCell(j.appliedAt)},${escapeCsvCell(j.url)}\n`;
     });
 
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
@@ -503,6 +544,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       card.querySelector('.btn-edit-qa').addEventListener('click', () => {
         qaFormTitle.textContent = 'Edit Screening Rule';
         qaEditIndex.value = index;
+        qaFormContainer.dataset.origKeywords = item.keywords || '';
+        qaFormContainer.dataset.origAnswer = item.answer || '';
         qaInputKeywords.value = item.keywords || '';
         qaInputAnswer.value = item.answer || '';
         qaFormContainer.style.display = 'block';
@@ -510,13 +553,19 @@ document.addEventListener('DOMContentLoaded', async () => {
       });
 
       card.querySelector('.btn-delete-qa').addEventListener('click', async () => {
-        const data = await chrome.storage.local.get(['userProfile']);
-        const prof = data.userProfile || {};
-        const screening = prof.screening || [];
-        screening.splice(index, 1);
-        prof.screening = screening;
-        await chrome.storage.local.set({ userProfile: prof });
-        renderQaBank(screening);
+        const resp = await sendMessageBg({ action: 'DELETE_QA_RULE', rule: { keywords: item.keywords, answer: item.answer } });
+        if (resp?.success) {
+          renderQaBank(resp.screening || []);
+        } else {
+          const data = await chrome.storage.local.get(['userProfile']);
+          const prof = data.userProfile || {};
+          const screening = Array.isArray(prof.screening) ? [...prof.screening] : [];
+          const idx = screening.findIndex(r => r.keywords === item.keywords && r.answer === item.answer);
+          if (idx !== -1) screening.splice(idx, 1);
+          prof.screening = screening;
+          await chrome.storage.local.set({ userProfile: prof });
+          renderQaBank(screening);
+        }
       });
 
       qaListContainer.appendChild(card);
@@ -526,6 +575,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   btnOpenAddQa?.addEventListener('click', () => {
     qaFormTitle.textContent = 'Add Screening Rule';
     qaEditIndex.value = '-1';
+    delete qaFormContainer.dataset.origKeywords;
+    delete qaFormContainer.dataset.origAnswer;
     qaInputKeywords.value = '';
     qaInputAnswer.value = '';
     qaFormContainer.style.display = 'block';
@@ -533,6 +584,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
 
   btnCancelQa?.addEventListener('click', () => {
+    delete qaFormContainer.dataset.origKeywords;
+    delete qaFormContainer.dataset.origAnswer;
     qaFormContainer.style.display = 'none';
   });
 
@@ -544,20 +597,31 @@ document.addEventListener('DOMContentLoaded', async () => {
       return;
     }
 
-    const data = await chrome.storage.local.get(['userProfile']);
-    const prof = data.userProfile || {};
-    const screening = prof.screening || [];
     const editIdx = parseInt(qaEditIndex.value, 10);
+    const original = (editIdx >= 0 && qaFormContainer.dataset.origKeywords !== undefined)
+      ? { keywords: qaFormContainer.dataset.origKeywords, answer: qaFormContainer.dataset.origAnswer || '' }
+      : null;
 
-    if (editIdx >= 0 && editIdx < screening.length) {
-      screening[editIdx] = { keywords, answer };
+    const resp = await sendMessageBg({ action: 'UPSERT_QA_RULE', rule: { keywords, answer }, original });
+    if (resp?.success) {
+      renderQaBank(resp.screening || []);
     } else {
-      screening.push({ keywords, answer });
+      const data = await chrome.storage.local.get(['userProfile']);
+      const prof = data.userProfile || {};
+      const screening = Array.isArray(prof.screening) ? [...prof.screening] : [];
+      if (original) {
+        const idx = screening.findIndex(r => r.keywords === original.keywords && r.answer === original.answer);
+        if (idx !== -1) screening[idx] = { keywords, answer };
+        else screening.push({ keywords, answer });
+      } else {
+        screening.push({ keywords, answer });
+      }
+      prof.screening = screening;
+      await chrome.storage.local.set({ userProfile: prof });
+      renderQaBank(screening);
     }
-
-    prof.screening = screening;
-    await chrome.storage.local.set({ userProfile: prof });
-    renderQaBank(screening);
+    delete qaFormContainer.dataset.origKeywords;
+    delete qaFormContainer.dataset.origAnswer;
     qaFormContainer.style.display = 'none';
   });
 
@@ -729,7 +793,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         logsBreakdownContainer.innerHTML = '<div style="text-align: center; color: var(--text-secondary); padding: 25px 10px; font-size: 11.5px;">No auto-apply sessions recorded today.<br>Click "Start Auto-Apply" to begin!</div>';
       }
 
-      const dailyReasons = Object.assign({}, autoApplySession.skipReasons || {}, rec.skipReasons || {});
+      const isSessionToday = Boolean(autoApplySession.startTime && getLocalDateKey(new Date(autoApplySession.startTime)) === todayKey);
+      const dailyReasons = Object.assign({}, isSessionToday ? (autoApplySession.skipReasons || {}) : {}, rec.skipReasons || {});
       renderDropoffAnalytics(dailyReasons, skipped);
     } else if (period === 'weekly') {
       const days = [];
@@ -774,7 +839,12 @@ document.addEventListener('DOMContentLoaded', async () => {
       logsMetricSkipped.textContent = skippedSum;
 
       const processed = appliedSum + savedSum;
-      const targetJobs = Math.max(25, sessSum * 25);
+      const userMaxJobs = Math.max(1, parseInt(ruleMaxJobs?.value, 10) || 25);
+      const weeklyDateSet = new Set(days.map(d => d.dateKey));
+      const weeklySessRecords = sessions.filter(s => weeklyDateSet.has(s.date));
+      const targetJobs = weeklySessRecords.length > 0
+        ? weeklySessRecords.reduce((acc, s) => acc + (parseInt(s.maxJobs, 10) || userMaxJobs), 0)
+        : Math.max(userMaxJobs, sessSum * userMaxJobs);
       logsProgressTitle.textContent = 'Weekly Progress';
       logsProgressText.textContent = `${processed} / ${targetJobs} Jobs`;
       logsProgressBarFill.style.width = `${Math.min(100, Math.round((processed / targetJobs) * 100))}%`;
@@ -858,7 +928,11 @@ document.addEventListener('DOMContentLoaded', async () => {
       logsMetricSkipped.textContent = skippedSum;
 
       const processed = appliedSum + savedSum;
-      const targetJobs = Math.max(50, sessSum * 25);
+      const userMaxJobs = Math.max(1, parseInt(ruleMaxJobs?.value, 10) || 25);
+      const monthlySessRecords = sessions.filter(s => s.date && s.date.startsWith(monthPrefix));
+      const targetJobs = monthlySessRecords.length > 0
+        ? monthlySessRecords.reduce((acc, s) => acc + (parseInt(s.maxJobs, 10) || userMaxJobs), 0)
+        : Math.max(userMaxJobs, sessSum * userMaxJobs);
       logsProgressTitle.textContent = 'Monthly Progress';
       logsProgressText.textContent = `${processed} / ${targetJobs} Jobs`;
       logsProgressBarFill.style.width = `${Math.min(100, Math.round((processed / targetJobs) * 100))}%`;
@@ -959,7 +1033,11 @@ document.addEventListener('DOMContentLoaded', async () => {
       logsMetricSkipped.textContent = skippedSum;
 
       const processed = appliedSum + savedSum;
-      const targetJobs = Math.max(100, sessSum * 25);
+      const userMaxJobs = Math.max(1, parseInt(ruleMaxJobs?.value, 10) || 25);
+      const yearlySessRecords = sessions.filter(s => s.date && s.date.startsWith(yearPrefix));
+      const targetJobs = yearlySessRecords.length > 0
+        ? yearlySessRecords.reduce((acc, s) => acc + (parseInt(s.maxJobs, 10) || userMaxJobs), 0)
+        : Math.max(userMaxJobs, sessSum * userMaxJobs);
       logsProgressTitle.textContent = 'Yearly Progress';
       logsProgressText.textContent = `${processed} / ${targetJobs} Jobs`;
       logsProgressBarFill.style.width = `${Math.min(100, Math.round((processed / targetJobs) * 100))}%`;
@@ -1043,10 +1121,9 @@ document.addEventListener('DOMContentLoaded', async () => {
       csv += '\n=== SESSION RUN DETAILS ===\n';
       csv += 'SessionID,Date,StartTime,EndTime,Query,Location,Scanned,Applied,Saved,Skipped,Status\n';
       sessions.forEach(s => {
-        const escape = (val) => `"${String(val || '').replace(/"/g, '""')}"`;
         const start = s.startTime ? new Date(s.startTime).toISOString() : '';
         const end = s.endTime ? new Date(s.endTime).toISOString() : '';
-        csv += `${escape(s.id)},${escape(s.date)},${escape(start)},${escape(end)},${escape(s.query)},${escape(s.location)},${s.stats?.scanned || 0},${s.stats?.applied || 0},${s.stats?.saved || 0},${s.stats?.skipped || 0},${escape(s.status)}\n`;
+        csv += `${escapeCsvCell(s.id)},${escapeCsvCell(s.date)},${escapeCsvCell(start)},${escapeCsvCell(end)},${escapeCsvCell(s.query)},${escapeCsvCell(s.location)},${s.stats?.scanned || 0},${s.stats?.applied || 0},${s.stats?.saved || 0},${s.stats?.skipped || 0},${escapeCsvCell(s.status)}\n`;
       });
     }
 
@@ -1068,16 +1145,23 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
 
   btnStart.addEventListener('click', async () => {
-    const parsedExp = parseFloat(ruleExp.value);
-    const parsedSalary = parseInt(ruleSalary.value, 10);
+    const clampedExp = clampNumber(ruleExp.value, 0, 20, 1);
+    const clampedSalary = Math.round(clampNumber(ruleSalary.value, 0, 10000000, 25000));
+    const clampedMaxJobs = Math.round(clampNumber(ruleMaxJobs.value, 1, 100, 25));
+    const clampedDelay = Math.round(clampNumber(ruleDelay.value, 500, 10000, 1500));
+    ruleExp.value = clampedExp;
+    ruleSalary.value = clampedSalary;
+    ruleMaxJobs.value = clampedMaxJobs;
+    ruleDelay.value = clampedDelay;
+
     const customSettings = {
       targetJobQuery: ruleQuery.value.trim() || 'Data Analyst',
-      targetLocation: ruleLocation.value.trim() || 'City, State',
-      userYearsExp: Number.isFinite(parsedExp) ? parsedExp : 1,
-      minMonthlySalary: Number.isFinite(parsedSalary) ? parsedSalary : 25000,
+      targetLocation: ruleLocation.value.trim() || 'India',
+      userYearsExp: clampedExp,
+      minMonthlySalary: clampedSalary,
       unlistedExpAction: ruleUnlistedExp.value,
-      maxJobsPerSession: parseInt(ruleMaxJobs.value, 10) || 25,
-      stepDelayMs: parseInt(ruleDelay.value, 10) || 1500,
+      maxJobsPerSession: clampedMaxJobs,
+      stepDelayMs: clampedDelay,
       blacklistKeywords: ruleBlacklist.value.trim(),
       blockedCompanies: (ruleCompanyBlacklist?.value || '').trim(),
       targetResumeName: ruleTargetResume.value.trim(),
@@ -1115,16 +1199,23 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
 
   btnSaveRules.addEventListener('click', async () => {
-    const parsedExp = parseFloat(ruleExp.value);
-    const parsedSalary = parseInt(ruleSalary.value, 10);
+    const clampedExp = clampNumber(ruleExp.value, 0, 20, 1);
+    const clampedSalary = Math.round(clampNumber(ruleSalary.value, 0, 10000000, 25000));
+    const clampedMaxJobs = Math.round(clampNumber(ruleMaxJobs.value, 1, 100, 25));
+    const clampedDelay = Math.round(clampNumber(ruleDelay.value, 500, 10000, 1500));
+    ruleExp.value = clampedExp;
+    ruleSalary.value = clampedSalary;
+    ruleMaxJobs.value = clampedMaxJobs;
+    ruleDelay.value = clampedDelay;
+
     const updated = {
       targetJobQuery: ruleQuery.value.trim(),
       targetLocation: ruleLocation.value.trim(),
-      userYearsExp: Number.isFinite(parsedExp) ? parsedExp : 1,
-      minMonthlySalary: Number.isFinite(parsedSalary) ? parsedSalary : 25000,
+      userYearsExp: clampedExp,
+      minMonthlySalary: clampedSalary,
       unlistedExpAction: ruleUnlistedExp.value,
-      maxJobsPerSession: parseInt(ruleMaxJobs.value, 10) || 25,
-      stepDelayMs: parseInt(ruleDelay.value, 10) || 1500,
+      maxJobsPerSession: clampedMaxJobs,
+      stepDelayMs: clampedDelay,
       blacklistKeywords: ruleBlacklist.value.trim(),
       blockedCompanies: (ruleCompanyBlacklist?.value || '').trim(),
       targetResumeName: ruleTargetResume.value.trim(),
@@ -1147,10 +1238,30 @@ document.addEventListener('DOMContentLoaded', async () => {
     const prof = data.userProfile || {};
 
     if (!prof.personal) prof.personal = {};
-    prof.personal.fullName = profFullName.value.trim();
+    const fullName = profFullName.value.trim();
+    prof.personal.fullName = fullName;
+    if (fullName) {
+      const nameParts = fullName.split(/\s+/);
+      prof.personal.firstName = nameParts[0] || '';
+      prof.personal.lastName = nameParts.length > 1 ? nameParts.slice(1).join(' ') : '';
+    } else if (prof.personal.firstName === 'Your' && prof.personal.lastName === 'Name') {
+      prof.personal.firstName = '';
+      prof.personal.lastName = '';
+    }
     prof.personal.phone = profPhone.value.trim();
     prof.personal.email = profEmail.value.trim();
-    prof.personal.city = profCity.value.trim();
+    const cityVal = profCity.value.trim();
+    prof.personal.city = cityVal;
+    if (cityVal.includes(',')) {
+      const locParts = cityVal.split(',').map(p => p.trim()).filter(Boolean);
+      if (locParts.length >= 2) prof.personal.state = locParts[1];
+      if (locParts.length >= 3) prof.personal.country = locParts[2];
+    } else if (prof.personal.state === 'State') {
+      prof.personal.state = '';
+    }
+    if (prof.personal.country === 'Country') {
+      prof.personal.country = '';
+    }
 
     if (!prof.work) prof.work = {};
     if (!prof.work.currentRole) prof.work.currentRole = {};
@@ -1181,8 +1292,6 @@ document.addEventListener('DOMContentLoaded', async () => {
       progressText.textContent = `${processed} / ${maxJobs} Jobs`;
       const pct = Math.min(100, Math.round((processed / maxJobs) * 100));
       progressBarFill.style.width = `${pct}%`;
-
-      renderAnalytics(currentLogsPeriod);
     }
     if (request.action === 'ANALYTICS_UPDATED') {
       renderAnalytics(currentLogsPeriod);
