@@ -30,6 +30,7 @@
   let isHalted = false;
   let activeRunId = 0;
   let processedJks = new Set();
+  let unverifiedJksThisRun = new Set();
 
   function sendMessageAsync(payload, timeoutMs = 4000) {
     return new Promise((resolve) => {
@@ -1053,10 +1054,14 @@
       '.jobsearch-JobComponent',
       '#viewJobSSRRoot'
     ];
+    let firstVisible = null;
     for (const sel of candidates) {
       const el = doc.querySelector(sel);
       if (el && (doc !== document || el.offsetWidth > 0 || el.offsetHeight > 0)) {
-        return { container: el, doc, iframe: null };
+        if (findDescriptionElement(el, doc)) {
+          return { container: el, doc, iframe: null };
+        }
+        if (!firstVisible) firstVisible = el;
       }
     }
     const iframe = doc.querySelector('iframe#vjs-container-iframe, iframe[name="vjs-container-iframe"], iframe[src*="viewjob"]');
@@ -1065,9 +1070,14 @@
         const idoc = iframe.contentDocument || iframe.contentWindow?.document;
         if (idoc && idoc.body) {
           const inner = idoc.querySelector('#viewJobSSRRoot, .jobsearch-JobComponent, #jobsearch-ViewjobPaneWrapper') || idoc.body;
-          return { container: inner, doc: idoc, iframe };
+          if (findDescriptionElement(inner, idoc) || !firstVisible) {
+            return { container: inner, doc: idoc, iframe };
+          }
         }
       } catch (_) {}
+    }
+    if (firstVisible) {
+      return { container: firstVisible, doc, iframe: null };
     }
     return { container: null, doc, iframe: null };
   }
@@ -1129,7 +1139,7 @@
     for (const sel of scopedSelectors) {
       const nodes = container.querySelectorAll(sel);
       for (const el of nodes) {
-        if (el.closest?.('[data-testid*="similar" i], [class*="SimilarJobs" i], [id*="similar" i]')) continue;
+        if (el.closest?.('[data-testid*="similar" i], [class*="SimilarJobs" i], [id*="similar" i], [data-testid*="related" i], [data-testid*="recommend" i], [class*="job_seen_beacon" i], [class*="RelatedJobs" i], .tapItem')) continue;
         const attrJk = el.getAttribute?.('data-jk');
         if (attrJk) return attrJk;
         const href = el.getAttribute?.('href') || '';
@@ -1269,36 +1279,72 @@
   }
 
   // Fetch full job description from same-origin /viewjob?jk=... when right-side pane fails to sync
-  async function fetchJobDetailsFallback(jk) {
-    if (!hasRealJk(jk) || typeof fetch !== 'function' || typeof DOMParser !== 'function') return null;
+  async function fetchJobDetailsFallback(jk, diagOut = null) {
+    const setReason = (reason) => {
+      if (diagOut && typeof diagOut === 'object') diagOut.fallbackReason = reason;
+    };
+    if (!hasRealJk(jk)) {
+      setReason('no_valid_jk');
+      return null;
+    }
+    if (typeof fetch !== 'function' || typeof DOMParser !== 'function') {
+      setReason('fetch_unavailable');
+      return null;
+    }
     const url = `${window.location.origin}/viewjob?jk=${encodeURIComponent(jk)}`;
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
-    const timer = controller ? setTimeout(() => controller.abort(), 6000) : null;
+    let timedOut = false;
+    const timer = controller ? setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 6000) : null;
     try {
       const resp = await fetch(url, {
         credentials: 'same-origin',
         headers: { 'Accept': 'text/html' },
         signal: controller ? controller.signal : undefined
       });
-      if (!resp || !resp.ok) return null;
+      if (!resp) {
+        setReason('no_response');
+        return null;
+      }
+      if (!resp.ok) {
+        setReason(`http_${resp.status}${resp.statusText ? ` (${resp.statusText})` : ''}`);
+        return null;
+      }
       const html = await resp.text();
-      if (!html) return null;
+      if (!html) {
+        setReason('empty_html');
+        return null;
+      }
       const lowerHtml = html.toLowerCase();
       // Do not treat verification/captcha/auth walls as valid job descriptions
       if (
         (lowerHtml.includes('cf-chl-') || lowerHtml.includes('just a moment...') || lowerHtml.includes('captcha')) &&
         !lowerHtml.includes('jobdescriptiontext')
       ) {
+        setReason('captcha_challenge');
         return null;
       }
       const parsedDoc = new DOMParser().parseFromString(html, 'text/html');
       const root = parsedDoc.querySelector('#viewJobSSRRoot, .jobsearch-JobComponent, #jobsearch-ViewjobPaneWrapper') || parsedDoc.body;
       const descEl = findDescriptionElement(root, parsedDoc);
-      if (!descEl) return null;
+      if (!descEl) {
+        setReason('no_desc_selector');
+        return null;
+      }
       const descText = extractStructuredText(descEl);
-      if (descText.length < 30) return null;
+      if (descText.length < 30) {
+        setReason(`desc_too_short_${descText.length}`);
+        return null;
+      }
       return { source: 'fetch', container: root, doc: parsedDoc, descEl };
-    } catch (_) {
+    } catch (err) {
+      if (timedOut || err?.name === 'AbortError') {
+        setReason('timeout');
+      } else {
+        setReason(`network_error:${err?.message || 'unknown'}`);
+      }
       return null;
     } finally {
       if (timer) clearTimeout(timer);
@@ -1306,7 +1352,10 @@
   }
 
   // Wait for right-side job description to actually switch to and match the clicked card
-  async function waitForJobDetails(card, maxWaitMs = 6000) {
+  async function waitForJobDetails(card, maxWaitMs = 6000, diagOut = null) {
+    const setPaneReason = (reason) => {
+      if (diagOut && typeof diagOut === 'object') diagOut.paneReason = reason;
+    };
     const cardTitle = getCardTitle(card);
     const cardCompany = getCardCompany(card);
     const cardJk = card?.getAttribute('data-jk') || card?.querySelector('[data-jk]')?.getAttribute('data-jk') ||
@@ -1322,10 +1371,23 @@
     const prevTitleNorm = normalizeTitleForMatch(prevPane.container ? getPaneTitle(prevPane.container) : '');
 
     const paneMatchesCurrentCard = (pane, descEl, elapsedMs) => {
-      if (!pane?.container || !descEl) return false;
-      if (isPaneLoading(pane.container, descEl)) return false;
+      if (!pane?.container) {
+        setPaneReason('no_pane');
+        return false;
+      }
+      if (!descEl) {
+        setPaneReason('no_desc_el');
+        return false;
+      }
+      if (isPaneLoading(pane.container, descEl)) {
+        setPaneReason('loading');
+        return false;
+      }
       const descClean = normalizeJobText(descEl.textContent || '').trim();
-      if (descClean.length < 30) return false;
+      if (descClean.length < 30) {
+        setPaneReason(`desc_too_short_${descClean.length}`);
+        return false;
+      }
 
       const paneJk = getPaneJobKey(pane.container, pane.doc);
       const urlVjk = getUrlParam('vjk');
@@ -1336,6 +1398,7 @@
 
       // Reject immediately if the pane explicitly advertises a DIFFERENT job key
       if (realCardJk && paneJk && paneJk !== realCardJk) {
+        setPaneReason(`jk_mismatch:${paneJk}!=${realCardJk}`);
         return false;
       }
 
@@ -1344,6 +1407,7 @@
         if (prevPaneJk === realCardJk || descUpdated || elapsedMs >= 1500) {
           return true;
         }
+        setPaneReason('jk_match_stale');
         return false;
       }
 
@@ -1352,6 +1416,7 @@
         const titleOk = !cardTitle || !paneTitle || titlesMatch(cardTitle, paneTitle);
         if (prevVjk === realCardJk && titleOk) return true;
         if (descUpdated && titleOk) return true;
+        setPaneReason(!titleOk ? `vjk_title_mismatch:${paneTitle.slice(0, 40)}` : 'vjk_stale_content');
         return false;
       }
 
@@ -1361,8 +1426,17 @@
         if (!titleChanged || descUpdated || normalizeTitleForMatch(paneTitle) !== prevTitleNorm) {
           return true;
         }
+        setPaneReason('stale_content');
+        return false;
       }
 
+      if (!paneTitle) {
+        setPaneReason('no_pane_title');
+      } else if (cardTitle && !titlesMatch(cardTitle, paneTitle)) {
+        setPaneReason(`title_mismatch:${paneTitle.slice(0, 40)}`);
+      } else {
+        setPaneReason(`company_mismatch:${paneCompany.slice(0, 40)}`);
+      }
       return false;
     };
 
@@ -1399,10 +1473,14 @@
 
     // Never return a stale previous-card description; fall back to same-origin /viewjob fetch
     if (realCardJk && !isHalted) {
-      log(`ℹ️ Details pane did not sync in time for "${cardTitle || realCardJk}". Fetching full job description...`, 'info');
-      return await fetchJobDetailsFallback(realCardJk);
+      const paneNote = diagOut?.paneReason ? ` [${diagOut.paneReason}]` : '';
+      log(`ℹ️ Details pane did not sync in time for "${cardTitle || realCardJk}"${paneNote}. Fetching full job description...`, 'info');
+      return await fetchJobDetailsFallback(realCardJk, diagOut);
     }
 
+    if (!realCardJk && diagOut && typeof diagOut === 'object') {
+      diagOut.fallbackReason = 'no_valid_jk';
+    }
     return null;
   }
 
@@ -1669,20 +1747,19 @@
                card.querySelector('a[id^="job_"]')?.id?.replace('job_', '') ||
                `job_${Date.now()}`;
 
-    if (processedJks.has(jk)) {
+    if (processedJks.has(jk) || unverifiedJksThisRun.has(jk)) {
       card.style.border = originalBorder;
       return 'already_processed';
     }
 
     // Click card and wait for VERIFIED right-side details (or same-origin /viewjob fallback)
     const cardTitleFallback = getCardTitle(card);
-    const details = await waitForJobDetails(card, 6000);
+    const detailsDiag = {};
+    const details = await waitForJobDetails(card, 6000, detailsDiag);
     if (isHalted) {
       card.style.border = originalBorder;
       return 'halted';
     }
-
-    await persistProcessedJk(jk);
 
     const recordSkip = async (reason) => {
       outcomeTracker.recorded = true;
@@ -1695,11 +1772,19 @@
     };
 
     if (!details || !details.descEl) {
-      log(`⏭️ Skipped: Could not load/verify job description for "${cardTitleFallback || jk}".`, 'warning');
+      // Do NOT permanently persist transient load failures — skip only for this run so future scans can retry
+      unverifiedJksThisRun.add(jk);
+      const reasons = [
+        detailsDiag.paneReason ? `pane: ${detailsDiag.paneReason}` : '',
+        detailsDiag.fallbackReason ? `fetch: ${detailsDiag.fallbackReason}` : ''
+      ].filter(Boolean).join('; ');
+      log(`⏭️ Skipped: Could not load/verify job description for "${cardTitleFallback || jk}"${reasons ? ` (${reasons})` : ''}. Will retry on a future scan.`, 'warning');
       await recordSkip('unrecognized');
       card.style.border = originalBorder;
       return 'skipped_unverified_desc';
     }
+
+    await persistProcessedJk(jk);
 
     const viewPane = details.container;
     const descEl = details.descEl;
@@ -2138,6 +2223,7 @@
     isHalted = false;
 
     log('Starting Auto-Applier crawler loop...', 'info');
+    unverifiedJksThisRun.clear();
     await loadProcessedJks();
 
     try {
