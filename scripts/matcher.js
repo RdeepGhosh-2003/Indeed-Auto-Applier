@@ -116,7 +116,7 @@
     { keys: ['email address'], path: 'personal.email' },
     { keys: ['contact number', 'phone number', 'mobile number'], path: 'personal.phone' },
     { keys: ['current city'], path: 'personal.city' },
-    { keys: ['linkedin profile', 'linkedin url', 'website', 'personal website', 'portfolio website'], path: 'personal.linkedin' },
+    { keys: ['linkedin profile', 'linkedin url', 'personal website', 'portfolio website'], path: 'personal.linkedin' },
 
     // Education (Specific compound keys)
     { keys: ['highest qualification', 'highest degree', 'education level', 'qualification', 'degree'], path: 'education.degree' },
@@ -133,7 +133,7 @@
     { keys: ['city', 'location'], path: 'personal.city' },
     { keys: ['state', 'province'], path: 'personal.state' },
     { keys: ['country'], path: 'personal.country' },
-    { keys: ['linkedin'], path: 'personal.linkedin' },
+    { keys: ['linkedin', 'website'], path: 'personal.linkedin' },
     { keys: ['github', 'portfolio'], path: 'personal.github' },
     { keys: ['degree', 'qualification'], path: 'education.degree' },
     { keys: ['major'], path: 'education.major' },
@@ -172,13 +172,7 @@
 
     // Support both iframe and direct full-tab application URLs
     const href = (typeof window !== 'undefined' && window.location && window.location.href) ? window.location.href : '';
-    if (
-      href.includes('indeed.com/apply') ||
-      href.includes('/apply') ||
-      href.includes('smartapply.indeed.com') ||
-      href.includes('indeedapply.com') ||
-      href.includes('ia.indeed.com')
-    ) {
+    if (isApplyWizardUrl(href)) {
       const mainEl = document.querySelector('main, #ia-container, [role="main"], form');
       if (mainEl && (mainEl.offsetWidth > 0 || mainEl.offsetHeight > 0)) return mainEl;
       return document.body;
@@ -393,7 +387,7 @@
     const matchKeyWithBoundary = (text, key) => {
       const k = String(key || '').toLowerCase().trim();
       if (!k) return false;
-      const left = k.startsWith('.') ? '(?<![a-z0-9_])' : '(?<![a-z0-9_])';
+      const left = k.startsWith('.') ? '(?:(?<![a-z0-9_])|(?<=\\basp)|(?<=\\bvb)|(?<=\\bado))' : '(?<![a-z0-9_])';
       const right = /[+#]$/.test(k) ? '(?![a-z_+#])' : '(?![a-z0-9_])';
       return new RegExp(`${left}${escapeRx(k)}${right}`, 'i').test(text);
     };
@@ -447,7 +441,10 @@
     // Pass 2: Screening Q&A bank (takes precedence over generic single-word keys)
     if (profile.screening && Array.isArray(profile.screening)) {
       const cleanLabelText = labelText.replace(/[^a-z0-9+#. ]/g, ' ').replace(/\s+/g, ' ').trim();
-      const STOP_WORDS = new Set(['what', 'your', 'with', 'have', 'from', 'this', 'that', 'rate', 'how', 'are', 'you', 'the', 'for', 'and']);
+      const STOP_WORDS = new Set([
+        'what', 'your', 'with', 'have', 'from', 'this', 'that', 'rate', 'how', 'are', 'you', 'the', 'for', 'and',
+        'many', 'does', 'will', 'would', 'could', 'can', 'please', 'select', 'choose', 'enter', 'provide'
+      ]);
 
       for (const item of profile.screening) {
         if (!item.keywords || !item.answer) continue;
@@ -697,7 +694,7 @@
   function isOfficeOrCommuteQuestion(text) {
     if (!text) return false;
     const t = String(text).toLowerCase();
-    return t.includes('office') || t.includes('work from') || t.includes('commute') || t.includes('relocate') || t.includes('on-site') || t.includes('hybrid') || t.includes('in-person') || t.includes('days/week') || t.includes('hyderabad');
+    return t.includes('office') || t.includes('work from') || t.includes('commute') || t.includes('relocate') || t.includes('on-site') || t.includes('hybrid') || t.includes('in-person') || t.includes('days/week');
   }
 
   /**

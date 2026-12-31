@@ -99,6 +99,14 @@ document.addEventListener('DOMContentLoaded', async () => {
   const profCurrCompany = document.getElementById('prof-curr-company');
   const profYearsExp = document.getElementById('prof-years-exp');
   const profNotice = document.getElementById('prof-notice');
+  const profCurrSalary = document.getElementById('prof-curr-salary');
+  const profExpSalary = document.getElementById('prof-exp-salary');
+  const profLinkedin = document.getElementById('prof-linkedin');
+  const profGithub = document.getElementById('prof-github');
+  const profDegree = document.getElementById('prof-degree');
+  const profMajor = document.getElementById('prof-major');
+  const profUniversity = document.getElementById('prof-university');
+  const profGradYear = document.getElementById('prof-grad-year');
   const btnSaveProfile = document.getElementById('btn-save-profile');
 
   // Screening Q&A Bank elements
@@ -230,6 +238,14 @@ document.addEventListener('DOMContentLoaded', async () => {
     profCurrCompany.value = profile.work?.currentRole?.company || '';
     profYearsExp.value = profile.work?.currentRole?.yearsExperience || '1';
     profNotice.value = profile.work?.targetRole?.noticePeriod || 'Immediate / 15 Days';
+    if (profCurrSalary) profCurrSalary.value = profile.work?.currentRole?.currentSalary || '';
+    if (profExpSalary) profExpSalary.value = profile.work?.targetRole?.expectedSalary || '';
+    if (profLinkedin) profLinkedin.value = profile.personal?.linkedin || '';
+    if (profGithub) profGithub.value = profile.personal?.github || '';
+    if (profDegree) profDegree.value = profile.education?.degree || '';
+    if (profMajor) profMajor.value = profile.education?.major || '';
+    if (profUniversity) profUniversity.value = profile.education?.university || '';
+    if (profGradYear) profGradYear.value = profile.education?.graduationYear || '';
 
     const session = data.autoApplySession || { isRunning: false, stats: { scanned: 0, applied: 0, saved: 0, skipped: 0 } };
     updateSessionUI(session);
@@ -746,7 +762,10 @@ document.addEventListener('DOMContentLoaded', async () => {
       logsMetricSkipped.textContent = skipped;
 
       const processed = applied + saved;
-      const targetJobs = (parseInt(ruleMaxJobs?.value, 10) || 25) * Math.max(1, sessCount);
+      const userMaxJobs = Math.max(1, parseInt(ruleMaxJobs?.value, 10) || 25);
+      const targetJobs = todaySessions.length > 0
+        ? todaySessions.reduce((acc, s) => acc + (parseInt(s.maxJobs, 10) || userMaxJobs), 0)
+        : userMaxJobs * Math.max(1, sessCount);
       logsProgressTitle.textContent = 'Session Progress';
       logsProgressText.textContent = `${processed} / ${targetJobs} Jobs`;
       const pct = Math.min(100, Math.round((processed / targetJobs) * 100));
@@ -1156,7 +1175,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     const customSettings = {
       targetJobQuery: ruleQuery.value.trim() || 'Data Analyst',
-      targetLocation: ruleLocation.value.trim() || 'India',
+      targetLocation: ruleLocation.value.trim(),
       userYearsExp: clampedExp,
       minMonthlySalary: clampedSalary,
       unlistedExpAction: ruleUnlistedExp.value,
@@ -1254,23 +1273,33 @@ document.addEventListener('DOMContentLoaded', async () => {
     prof.personal.city = cityVal;
     if (cityVal.includes(',')) {
       const locParts = cityVal.split(',').map(p => p.trim()).filter(Boolean);
-      if (locParts.length >= 2) prof.personal.state = locParts[1];
+      prof.personal.state = locParts.length >= 2 ? locParts[1] : '';
       if (locParts.length >= 3) prof.personal.country = locParts[2];
-    } else if (prof.personal.state === 'State') {
+    } else {
       prof.personal.state = '';
     }
     if (prof.personal.country === 'Country') {
       prof.personal.country = '';
     }
+    if (profLinkedin) prof.personal.linkedin = profLinkedin.value.trim();
+    if (profGithub) prof.personal.github = profGithub.value.trim();
 
     if (!prof.work) prof.work = {};
     if (!prof.work.currentRole) prof.work.currentRole = {};
     prof.work.currentRole.jobTitle = profCurrTitle.value.trim();
     prof.work.currentRole.company = profCurrCompany.value.trim();
     prof.work.currentRole.yearsExperience = profYearsExp.value.trim();
+    if (profCurrSalary) prof.work.currentRole.currentSalary = profCurrSalary.value.trim();
 
     if (!prof.work.targetRole) prof.work.targetRole = {};
     prof.work.targetRole.noticePeriod = profNotice.value.trim();
+    if (profExpSalary) prof.work.targetRole.expectedSalary = profExpSalary.value.trim();
+
+    if (!prof.education) prof.education = {};
+    if (profDegree) prof.education.degree = profDegree.value.trim();
+    if (profMajor) prof.education.major = profMajor.value.trim();
+    if (profUniversity) prof.education.university = profUniversity.value.trim();
+    if (profGradYear) prof.education.graduationYear = profGradYear.value.trim();
 
     await chrome.storage.local.set({ userProfile: prof });
     btnSaveProfile.textContent = '✅ Profile Saved!';

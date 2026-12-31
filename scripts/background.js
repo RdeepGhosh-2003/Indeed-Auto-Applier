@@ -42,7 +42,7 @@ function isIndeedApplyOnlyUrl(url) {
 }
 
 function isExternalRedirectUrl(url) {
-  if (!url) return true;
+  if (!url) return false;
   const lower = String(url).toLowerCase();
   if (lower === 'about:blank' || lower.startsWith('data:text/html')) return true;
   return /^https?:\/\/[^/]*(?:indeed\.com|indeed\.co\.[a-z]{2})\/(?:rc\/clk|m\/clk|clk|pagead\/a?clk|applystart|leaving|redirect)(?:\/|\?|$)/i.test(lower);
@@ -398,13 +398,17 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
         const kwIdx = screening.findIndex(item => normKey(item.keywords) === targetKwNorm);
         if (kwIdx !== -1) {
-          if (skipIfExists) continue;
-          screening[kwIdx] = { keywords, answer };
-          updated.push({ keywords, answer });
+          if (skipIfExists && screening[kwIdx].source !== 'auto') continue;
+          const entry = { keywords, answer };
+          if (skipIfExists) entry.source = 'auto';
+          screening[kwIdx] = entry;
+          updated.push(entry);
           changed = true;
         } else {
-          screening.push({ keywords, answer });
-          added.push({ keywords, answer });
+          const entry = { keywords, answer };
+          if (skipIfExists) entry.source = 'auto';
+          screening.push(entry);
+          added.push(entry);
           changed = true;
         }
       }
@@ -758,7 +762,9 @@ async function handleStartAutoApply(customSettings) {
     await closeExternalCheckTab(orphanedExtTabId, orphanedExtSourceTabId);
   }
 
-  await appendSessionLog(`🚀 Auto-Apply session started for "${rawQuery}" in "${settings.targetLocation || 'India'}" (Filter: Last 24 Hours)`, 'info');
+  const dateFilterLabelMap = { '24h': 'Last 24 Hours', '3d': 'Last 3 Days', '7d': 'Last 7 Days', '14d': 'Last 14 Days', '30d': 'Last 30 Days', 'all': 'Any Time' };
+  const dateFilterLabel = dateFilterLabelMap[settings.dateFilter] || 'Last 24 Hours';
+  await appendSessionLog(`🚀 Auto-Apply session started for "${rawQuery}" in "${settings.targetLocation || 'India'}" (Filter: ${dateFilterLabel})`, 'info');
 
   if (createdNewTab) {
     await appendSessionLog(`Opened new Indeed tab #${targetTab.id}...`, 'info');
@@ -1170,8 +1176,10 @@ async function handleQueryResultsFinished(summary, fromQueryIndex) {
     session.roleStartScanned = session.stats?.scanned || 0;
     const nextQuery = queue[nextIndex];
     const query = encodeURIComponent(nextQuery);
-    const loc = encodeURIComponent(session.settings?.targetLocation || 'Bangalore, Karnataka');
-    const searchUrl = `https://in.indeed.com/jobs?q=${query}&l=${loc}&fromage=1&sort=date`;
+    const loc = encodeURIComponent(session.settings?.targetLocation || 'India');
+    const dateFilterMap = { '24h': '1', '3d': '3', '7d': '7', '14d': '14', '30d': '30' };
+    const fromageVal = session.settings?.dateFilter === 'all' ? '' : (dateFilterMap[session.settings?.dateFilter] || '1');
+    const searchUrl = `https://in.indeed.com/jobs?q=${query}&l=${loc}${fromageVal ? `&fromage=${fromageVal}` : ''}&sort=date`;
 
     await appendSessionLog(`🔄 Multi-Role Queue: Advancing to next role [${nextIndex + 1}/${queue.length}]: "${nextQuery}"...`, 'info');
     await chrome.storage.local.set({ autoApplySession: session });
@@ -1907,7 +1915,7 @@ async function runExternalJobVerification(checkId) {
         return;
       }
 
-      if (isExternalRedirectUrl(tabUrl)) {
+      if (!tabUrl || isExternalRedirectUrl(tabUrl)) {
         if (!redirectWaitLogged && elapsed > 4000) {
           redirectWaitLogged = true;
           await appendSessionLog('⏳ Waiting for Indeed redirect to reach external website...', 'info');

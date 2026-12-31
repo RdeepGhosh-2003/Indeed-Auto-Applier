@@ -190,10 +190,10 @@
         .replace(/\b(?:job|req(?:uisition)?|ref(?:erence)?|posting|vacancy|role|position)\s*(?:id|no\.?|code|#)\s*[:#\-]?\s*\d+\b/gi, ' ')
         .replace(/\(\s*(?:19|20)\d{2}\s*\)/g, ' ');
 
-      const monthlyRe = /\b(?:month|monthly|pm|p\.m\.?|mo)\b|per\s+month|\/\s*mo\b|\/\s*month\b/;
-      const yearlyRe = /\b(?:year|yearly|yr|l\.?p\.?a\.?|annum|p\.?a\.?)\b|\/\s*yr\b|\/\s*year\b/;
-      const dailyRe = /\b(?:day|daily)\b|per\s+day|\/\s*day\b/;
-      const hourlyRe = /\b(?:hour|hourly|hr)\b|per\s+hour|\/\s*hr\b|\/\s*hour\b/;
+      const monthlyRe = /\b(?:month|monthly|pm|mo)(?![a-z0-9_])|(?<![a-z0-9_])p\.m\.?(?![a-z0-9_])|per\s+month|\/\s*mo(?![a-z0-9_])|\/\s*month(?![a-z0-9_])/;
+      const yearlyRe = /\b(?:year|yearly|yr|annum)(?![a-z0-9_])|(?<![a-z0-9_])(?:l\.?p\.?a\.?|p\.?a\.?)(?![a-z0-9_])|\/\s*yr(?![a-z0-9_])|\/\s*year(?![a-z0-9_])/;
+      const dailyRe = /\b(?:day|daily)(?![a-z0-9_])|per\s+day|\/\s*day(?![a-z0-9_])/;
+      const hourlyRe = /\b(?:hour|hourly|hr)(?![a-z0-9_])|per\s+hour|\/\s*hr(?![a-z0-9_])|\/\s*hour(?![a-z0-9_])/;
 
       const isExplicitYearly = yearlyRe.test(scrubbed);
       const isExplicitMonthly = monthlyRe.test(scrubbed);
@@ -224,7 +224,8 @@
         return val;
       };
 
-      const isMixedPeriod = isExplicitMonthly && isExplicitYearly;
+      const periodCount = [isExplicitMonthly, isExplicitYearly, isExplicitDaily, isExplicitHourly].filter(Boolean).length;
+      const isMixedPeriod = periodCount >= 2;
       const kVals = [];
       const kRe = /(\d+(?:\.\d+)?)\s*k\b/gi;
       let km;
@@ -237,20 +238,20 @@
         return { minMonthly: Math.min(...kVals), maxMonthly: Math.max(...kVals) };
       }
 
-      const numRe = /\d+/g;
+      const numRe = /\d+(?:\.\d+)?/g;
       const monthlyVals = [];
       const minTokenVal = isExplicitHourly ? 10 : 100;
       let nm;
       while ((nm = numRe.exec(scrubbed)) !== null) {
-        const n = parseInt(nm[0], 10);
-        if (isNaN(n) || n < minTokenVal) continue;
+        const n = parseFloat(nm[0]);
+        if (!Number.isFinite(n) || n < minTokenVal) continue;
         // Skip standalone 4-digit calendar years (e.g. 2025/2026) when not directly prefixed by currency
         const beforeNum = scrubbed.slice(Math.max(0, nm.index - 6), nm.index);
         if (!/[₹]|inr|rs/i.test(beforeNum) && /^20[2-3]\d$/.test(nm[0]) && scrubbed.length > 12) {
           continue;
         }
         const nearAfter = scrubbed.slice(nm.index + nm[0].length, nm.index + nm[0].length + 24);
-        monthlyVals.push(toMonthly(n, unitForContext(nearAfter, isMixedPeriod)));
+        monthlyVals.push(toMonthly(Math.round(n), unitForContext(nearAfter, isMixedPeriod)));
       }
       if (monthlyVals.length === 0) return null;
 
@@ -418,6 +419,10 @@
       if (/^\s*(?:option\s+)?(?:unavailable|discontinued|disabled)\b/i.test(after)) continue;
 
       if (!isLocationField && /^remote$/i.test(matched)) {
+        // Ignore partial/occasional hybrid remote mentions in prose descriptions
+        if (/\b(?:occasional(?:ly)?|partial(?:ly)?|limited|sometimes|rarely|\d+\s*days?(?:\s+a\s+week|\s*\/\s*week|\s+per\s+week)?)\s+$/i.test(before)) {
+          continue;
+        }
         // Ignore incidental technical/organizational mentions of "remote" in prose descriptions
         if (/^\s*(?:teams?|colleagues?|coworkers?|co-workers?|peers?|stakeholders?|members?|staff|workers?|workforce|employees?|users?|customers?|clients?|vendors?|partners?|managers?|leadership|desktop|access|support|troubleshooting|monitoring|servers?|systems?|devices?|machines?|databases?|infrastructure|networks?|connectivity|sites?|offices?|locations?|branches?|sensing|control|diagnostics?|administration|management|deployments?|backups?|sessions?|logging|storage|repositories?|repos?|apis?|calls?|interviews?|assessments?|onboarding|training|meetings?|learning|applicants?|candidates?)\b/i.test(after)) {
           continue;
@@ -443,8 +448,8 @@
     const isIndianCityTarget = isIndiaTarget || targetTokens.some(t =>
       /\b(?:bangalore|bengaluru|mumbai|pune|hyderabad|chennai|kolkata|delhi|ncr|gurgaon|gurugram|noida|ahmedabad|jaipur|kochi|cochin|indore|bhubaneswar|chandigarh|coimbatore|nagpur|lucknow|thiruvananthapuram|trivandrum|visakhapatnam|vizag|surat|vadodara|mysore|mysuru|mangalore)\b/i.test(t)
     );
-    const hasForeignUsCode = !/\b(?:join|with|contact|follow|for|reach|tell|meet|email|call)\s+US\b/i.test(locNorm) &&
-      foreignUsAbbrRe.test(locNorm);
+    const locForUsCheck = locNorm.replace(/\b(?:join|with|contact|follow|for|reach|tell|meet|email|call)\s+US\b/gi, ' ');
+    const hasForeignUsCode = foreignUsAbbrRe.test(locForUsCheck);
     const hasForeignStateOrCity = /,\s*(?:AL|AK|AZ|CA|CO|CT|DE|FL|HI|ID|IL|IA|KS|KY|ME|MD|MA|MI|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|PA|RI|SC|SD|TX|UT|VT|VA|WA|WV|WI|WY|DC|ON|BC|QC|AB|NSW|VIC)\b/.test(locNorm) ||
       /\b(?:houston|austin|dallas|chicago|seattle|boston|new york|san francisco|los angeles|toronto|vancouver|london|sydney|melbourne|dublin)\b/i.test(locLower);
     if (isIndianCityTarget && (foreignOnlyRe.test(locLower) || hasForeignUsCode || hasForeignStateOrCity) && !/\bindia\b/i.test(locLower)) {
@@ -1606,6 +1611,10 @@
             if (response.action === 'submitted') {
               log('🎉 Application submitted in application frame!', 'success');
               return { success: true };
+            } else if (response.action === 'submit_pending') {
+              log('⏳ Submitted application in frame; waiting for confirmation...', 'info');
+              await sleep(2000);
+              handled = true;
             } else if (response.action === 'captcha_detected') {
               playAudioChime();
               log('⚠️ CAPTCHA detected in application frame! Pausing...', 'warning');
@@ -1794,12 +1803,28 @@
     const titleEl = scope.querySelector('h2[data-testid="simpler-jobTitle"], .jobsearch-JobInfoHeader-title, h1.jobTitle, h2.jobTitle, [data-testid="jobsearch-JobInfoHeader-title"]');
     const companyEl = scope.querySelector('div[data-testid="inlineHeader-companyName"], [data-company-name="true"], [data-testid="company-name"], .companyName');
     const locationEl = scope.querySelector('div[data-testid="inlineHeader-companyLocation"], [data-testid="text-location"], .companyLocation');
-    const salaryEl = scope.querySelector('div[data-testid="attribute_snippet_testid"], div[data-testid="job-salary-snippet"], #salaryInfoAndJobType, .salary-snippet-container, [data-testid*="salary" i]') || card.querySelector('.salary-snippet-container, [data-testid="attribute_snippet_testid"], [data-testid="job-salary-snippet"], [data-testid*="salary" i]');
+    const pickSalaryText = (...roots) => {
+      const salarySelector = 'div[data-testid="job-salary-snippet"], #salaryInfoAndJobType, .salary-snippet-container, [data-testid*="salary" i], div[data-testid="attribute_snippet_testid"]';
+      let fallbackCandidate = '';
+      for (const root of roots) {
+        if (!root || typeof root.querySelectorAll !== 'function') continue;
+        const nodes = Array.from(root.querySelectorAll(salarySelector));
+        for (const el of nodes) {
+          const txt = (el.textContent || '').trim();
+          if (!txt) continue;
+          if (parseMonthlySalary(txt)) return txt;
+          if (!fallbackCandidate && /[₹]|\b(?:inr|rs\.?|l\.?p\.?a\.?|lakhs?|lacs?|salary|ctc|per\s+(?:month|year|annum|hour|day))\b/i.test(txt)) {
+            fallbackCandidate = txt;
+          }
+        }
+      }
+      return fallbackCandidate;
+    };
 
     const jobTitle = (titleEl ? titleEl.textContent.trim().replace(/\s*-\s*job\s+post\s*$/i, '') : '') || cardTitleFallback || 'Unknown Role';
     const company = (companyEl ? companyEl.textContent.trim() : '') || getCardCompany(card) || 'Unknown Company';
     const location = (locationEl ? locationEl.textContent.trim() : '') || (card.querySelector('[data-testid="text-location"], div[data-testid="text-location"], .companyLocation')?.textContent.trim() || '') || 'Unknown Location';
-    const salaryText = salaryEl ? salaryEl.textContent.trim() : '';
+    const salaryText = pickSalaryText(scope, card);
 
     // Read verified job details + full job description (excludes recommendation widgets/noise)
     const description = extractJobDescriptionText(viewPane, descEl);
@@ -2210,7 +2235,7 @@
     }
 
     if (!auth || !auth.isAllowed) {
-      if (auth?.reason === 'application_page' || auth?.reason === 'session_not_running') return;
+      if (auth?.reason === 'application_page' || auth?.reason === 'session_not_running' || auth?.reason === 'external_check_tab') return;
       console.log(`[Indeed Auto-Applier] Tab #${auth?.tabId} is waiting (session designated tab is #${auth?.sessionTabId}). Retrying in 3s...`);
       setTimeout(() => {
         if (!isRunning && !isStartingCrawl) runCrawlLoop();

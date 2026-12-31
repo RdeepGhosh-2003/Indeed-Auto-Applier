@@ -1,6 +1,7 @@
 :root {
   --bg-primary: #0f172a;
   --bg-secondary: #1e293b;
+  --bg-tertiary: #273449;
   --bg-card: #1e293b;
   --border-color: #334155;
   --text-primary: #f8fafc;
@@ -16,6 +17,7 @@
 [data-theme="light"] {
   --bg-primary: #f8fafc;
   --bg-secondary: #ffffff;
+  --bg-tertiary: #f1f5f9;
   --bg-card: #ffffff;
   --border-color: #e2e8f0;
   --text-primary: #0f172a;

@@ -102,10 +102,10 @@
 
   function loadProfile(callback) {
     chrome.storage.local.get(['userProfile', 'autoApplierSettings'], (res) => {
-      const prof = res?.userProfile || null;
+      const prof = res?.userProfile ? { ...res.userProfile } : null;
       if (prof) {
-        if (!prof.autoApplierSettings && res.autoApplierSettings) {
-          prof.autoApplierSettings = res.autoApplierSettings;
+        if (res?.autoApplierSettings) {
+          prof.autoApplierSettings = Object.assign({}, prof.autoApplierSettings || {}, res.autoApplierSettings);
         }
       }
       activeProfile = prof;
@@ -118,13 +118,13 @@
       if (changes.userProfile) {
         const prevSettings = activeProfile?.autoApplierSettings;
         const nextProf = changes.userProfile.newValue ? { ...changes.userProfile.newValue } : null;
-        if (nextProf && !nextProf.autoApplierSettings && prevSettings) {
-          nextProf.autoApplierSettings = prevSettings;
+        if (nextProf && prevSettings) {
+          nextProf.autoApplierSettings = Object.assign({}, nextProf.autoApplierSettings || {}, prevSettings);
         }
         activeProfile = nextProf;
       }
       if (changes.autoApplierSettings && activeProfile) {
-        activeProfile.autoApplierSettings = changes.autoApplierSettings.newValue;
+        activeProfile.autoApplierSettings = Object.assign({}, activeProfile.autoApplierSettings || {}, changes.autoApplierSettings.newValue || {});
       }
     }
   });
@@ -405,12 +405,20 @@
 
       let targetRadio = null;
 
-      // 1. Commute / Relocate
-      if (window.SpeedFillMatcher?.isOfficeOrCommuteQuestion(questionText)) {
-        targetRadio = radios.find(r => {
-          const txt = getRadioLabelText(r, group);
-          return txt && (txt.includes('yes') || txt.includes('relocate') || txt.includes('commute'));
-        });
+      // 1. Screening QA Bank keywords FIRST (so explicit user rules for relocate/commute/etc. override defaults)
+      if (prof.screening && Array.isArray(prof.screening)) {
+        for (const item of prof.screening) {
+          if (!item.keywords || !item.answer) continue;
+          if (matchesScreeningRule(questionText, item.keywords)) {
+            const ansLower = item.answer.toLowerCase().trim();
+            targetRadio = radios.find(r => {
+              const txt = getRadioLabelText(r, group).trim();
+              if (!txt || !ansLower) return false;
+              return txt === ansLower || (ansLower.length >= 2 && txt.includes(ansLower)) || (txt.length >= 2 && ansLower.includes(txt));
+            });
+            if (targetRadio) break;
+          }
+        }
       }
 
       // 2. City / Location (compare primary city name and aliases, not full "City, State" string)
@@ -429,20 +437,12 @@
         });
       }
 
-      // 3. Screening QA Bank keywords (boundary-safe + multi-word token overlap, non-empty radio label guard)
-      if (!targetRadio && prof.screening && Array.isArray(prof.screening)) {
-        for (const item of prof.screening) {
-          if (!item.keywords || !item.answer) continue;
-          if (matchesScreeningRule(questionText, item.keywords)) {
-            const ansLower = item.answer.toLowerCase().trim();
-            targetRadio = radios.find(r => {
-              const txt = getRadioLabelText(r, group).trim();
-              if (!txt || !ansLower) return false;
-              return txt === ansLower || (ansLower.length >= 2 && txt.includes(ansLower)) || (txt.length >= 2 && ansLower.includes(txt));
-            });
-            if (targetRadio) break;
-          }
-        }
+      // 3. Commute / Relocate fallback
+      if (!targetRadio && window.SpeedFillMatcher?.isOfficeOrCommuteQuestion(questionText)) {
+        targetRadio = radios.find(r => {
+          const txt = getRadioLabelText(r, group);
+          return txt && (txt.includes('yes') || txt.includes('relocate') || txt.includes('commute'));
+        });
       }
 
       // 4. Default yes / no fallback for eligibility
@@ -628,21 +628,27 @@
         if (matched) return;
       }
 
-      // 4. Fallback for required checkbox group if error is visible (e.g. "Choose an option to continue")
+      // 4. Fallback for required checkbox group if error is visible (never auto-check opt-outs, marketing, or blacklisted shifts)
       const groupText = (group.textContent || '').toLowerCase();
       const hasError = groupText.includes('choose an option') || groupText.includes('to continue') || group.querySelector('[class*="error" i], [role="alert" i]');
-      if (hasError && !checkboxes.some(cb => cb.checked) && checkboxes.length > 0) {
-        const firstCb = checkboxes[0];
-        if (window.SpeedFillMatcher?.setNativeCheckboxRadio) {
-          window.SpeedFillMatcher.setNativeCheckboxRadio(firstCb, true);
-        } else {
-          firstCb.click();
+      if (hasError && !checkboxes.some(cb => cb.checked) && checkboxes.length > 0 && !isOptOutOrMarketing(questionText)) {
+        const safeCb = checkboxes.find(cb => {
+          const lbl = getCheckboxLabelText(cb, group);
+          return !isOptOutOrMarketing(lbl) && !isBlacklistedShiftLabel(lbl);
+        });
+        if (safeCb) {
+          if (window.SpeedFillMatcher?.setNativeCheckboxRadio) {
+            window.SpeedFillMatcher.setNativeCheckboxRadio(safeCb, true);
+          } else {
+            safeCb.click();
+          }
+          count++;
         }
-        count++;
       }
     });
 
     // Also check standalone checkboxes not in groups
+    const isStandaloneOptOut = (txt) => /\b(?:do\s+not|don'?t|opt[\s-]?out|unsubscribe|marketing|promotional|newsletter|sms|text\s+message|whatsapp|contact\s+my\s+current\s+employer|not\s+to\s+be\s+contacted)\b/i.test(txt);
     const standaloneCheckboxes = Array.from(container.querySelectorAll('input[type="checkbox"]'))
       .filter(cb => !processedCheckboxes.has(cb) && !cb.checked);
 
@@ -651,6 +657,7 @@
       if (document.activeElement === cb || cb.dataset.speedfillUserEdited === 'true') return;
 
       const label = getCheckboxLabelText(cb, container);
+      if (isStandaloneOptOut(label)) return;
       if (label.includes('agree') || label.includes('acknowledge') || label.includes('certif') || label.includes('consent') || label.includes('confirm') || label.includes('authorized')) {
         if (window.SpeedFillMatcher?.setNativeCheckboxRadio) {
           window.SpeedFillMatcher.setNativeCheckboxRadio(cb, true);
@@ -753,9 +760,14 @@
 
     let unmatchedCount = 0;
 
-    // 🛡️ GLOBAL TYPING GUARD: Pause if user is actively typing in an input or textarea
+    // 🛡️ GLOBAL TYPING GUARD: Pause if user is actively typing in a text/select input (don't block on radio/checkbox focus)
     const activeEl = document.activeElement;
-    if (activeEl && ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName) && appContainer.contains(activeEl)) {
+    const isTypingControl = activeEl && (
+      activeEl.tagName === 'TEXTAREA' ||
+      activeEl.tagName === 'SELECT' ||
+      (activeEl.tagName === 'INPUT' && activeEl.type !== 'radio' && activeEl.type !== 'checkbox' && activeEl.type !== 'button' && activeEl.type !== 'submit')
+    );
+    if (isTypingControl && appContainer.contains(activeEl)) {
       unmatchedCount++;
     }
 
@@ -779,7 +791,7 @@
     };
 
     // 1. Standard Inputs (only block auto-advance on required empty fields)
-    const inputs = appContainer.querySelectorAll('input[type="text"], input[type="email"], input[type="tel"], input[type="number"], input:not([type]), textarea, select');
+    const inputs = appContainer.querySelectorAll('input[type="text"], input[type="email"], input[type="tel"], input[type="number"], input[type="url"], input[type="date"], input:not([type]), textarea, select');
     inputs.forEach(el => {
       if ((el.offsetWidth === 0 && el.offsetHeight === 0) || el.disabled || el.readOnly) return;
       if (window.SpeedFillMatcher?.isNonApplicationInput(el)) return;
@@ -1431,13 +1443,17 @@
           if (screening.some(item => normKey(item.keywords) === kwNorm && normKey(item.answer) === ansNorm)) continue;
           const kwIdx = screening.findIndex(item => normKey(item.keywords) === kwNorm);
           if (kwIdx !== -1) {
-            if (skipIfExists) continue;
-            screening[kwIdx] = { keywords, answer };
-            updated.push({ keywords, answer });
+            if (skipIfExists && screening[kwIdx].source !== 'auto') continue;
+            const entry = { keywords, answer };
+            if (skipIfExists) entry.source = 'auto';
+            screening[kwIdx] = entry;
+            updated.push(entry);
             changed = true;
           } else {
-            screening.push({ keywords, answer });
-            added.push({ keywords, answer });
+            const entry = { keywords, answer };
+            if (skipIfExists) entry.source = 'auto';
+            screening.push(entry);
+            added.push(entry);
             changed = true;
           }
         }
@@ -1485,13 +1501,32 @@
     });
   }
 
-  function markSaveButtonsInScopeAsSaved(scope) {
-    if (!scope || !scope.querySelectorAll) return;
-    scope.querySelectorAll('.speedfill-save-btn:not(.saved)').forEach(btn => {
+  let saveBtnOwnerCounter = 0;
+
+  function markSaveButtonForScopeAsSaved(scope) {
+    if (!scope) return;
+    const ownerId = scope.dataset?.speedfillOwnerId;
+    const markBtn = (btn) => {
+      if (!btn || btn.classList.contains('saved')) return;
       btn.innerHTML = '✅ Saved!';
       btn.classList.add('saved');
       btn.disabled = true;
-    });
+    };
+    if (scope.querySelectorAll) {
+      scope.querySelectorAll('.speedfill-save-btn:not(.saved)').forEach(markBtn);
+    }
+    if (ownerId && scope.ownerDocument) {
+      scope.ownerDocument.querySelectorAll(`.speedfill-save-btn[data-speedfill-owner="${ownerId}"]:not(.saved)`).forEach(markBtn);
+    }
+  }
+
+  function hasExistingSaveButtonForScope(container) {
+    if (!container) return false;
+    if (container.dataset?.speedfillSaveInjected === 'true') return true;
+    if (container.querySelector?.('.speedfill-save-btn')) return true;
+    const ownerId = container.dataset?.speedfillOwnerId;
+    if (ownerId && document.querySelector(`.speedfill-save-btn[data-speedfill-owner="${ownerId}"]`)) return true;
+    return false;
   }
 
   /**
@@ -1522,12 +1557,20 @@
       if (scope) learnedScopes.push(scope);
     };
 
-    // 1. User-edited radio & checkbox groups
+    // 1. User-edited radio & checkbox groups (skip outer wrappers that contain multiple distinct choice groups)
     const groups = appContainer.querySelectorAll?.('fieldset, [role="radiogroup"], [role="group"], .ia-Questions-item, div[class*="Question"], [class*="FormGroup"]') || [];
     groups.forEach(group => {
       if (window.SpeedFillMatcher?.isInsideExcludedContainer?.(group)) return;
       const choices = Array.from(group.querySelectorAll?.('input[type="radio"], input[type="checkbox"]') || []);
       if (choices.length === 0) return;
+
+      // Skip outer wrappers containing more than one distinct radio/checkbox group name or mixed types
+      const distinctGroupNames = new Set(choices.map(c => `${c.type}:${c.name || c.id || ''}`));
+      const hasMultipleTypes = new Set(choices.map(c => c.type)).size > 1;
+      const hasMultipleRadioNames = new Set(choices.filter(c => c.type === 'radio' && c.name).map(c => c.name)).size > 1;
+      const hasNestedChoiceGroup = Boolean(group.querySelector?.('fieldset, [role="radiogroup"], [role="group"]'));
+      if (hasMultipleTypes || hasMultipleRadioNames || (hasNestedChoiceGroup && distinctGroupNames.size > 1)) return;
+
       const groupEdited = group.dataset?.speedfillUserEdited === 'true' || choices.some(c => c.dataset?.speedfillUserEdited === 'true');
       if (!groupEdited) return;
       const groupKey = choices.map(c => c.name || c.id || '').join('|');
@@ -1561,17 +1604,17 @@
     const rules = Array.from(rulesByKw.values());
     if (rules.length === 0) return [];
 
-    // Do not overwrite manually curated rules from popup or explicit "Save to SpeedFill" clicks
+    // Do not overwrite manually curated rules; background updates existing source:'auto' rules only
     persistLearnedRules(rules, { skipIfExists: true }).then(resp => {
       const addedCount = resp?.added?.length || 0;
-      if (addedCount > 0) {
-        console.log(`[Indeed Auto-Applier] Auto-learned ${addedCount} Q&A rule(s) on ${triggerReason}:`, resp.added);
+      const updatedCount = resp?.updated?.length || 0;
+      if (addedCount > 0 || updatedCount > 0) {
+        console.log(`[Indeed Auto-Applier] Auto-learned ${addedCount} new / ${updatedCount} updated Q&A rule(s) on ${triggerReason}:`, resp.added, resp.updated);
       }
     }).catch(() => {});
 
     learnedScopes.forEach(scope => {
-      markSaveButtonsInScopeAsSaved(scope);
-      if (scope.parentElement) markSaveButtonsInScopeAsSaved(scope.parentElement);
+      markSaveButtonForScopeAsSaved(scope);
     });
 
     return rules;
@@ -1582,18 +1625,19 @@
    */
   function injectSaveButton(container, inputEl = null) {
     if (!container) return;
-    if (container.querySelector('.speedfill-save-btn')) return;
-    if (container.parentElement && container.parentElement.querySelector('.speedfill-save-btn')) return;
-    if (container.dataset.speedfillSaveInjected === 'true') return;
+    if (hasExistingSaveButtonForScope(container)) return;
 
     const targetInput = inputEl || container;
     if (targetInput.type === 'password' || targetInput.type === 'file') return;
 
+    const ownerId = container.dataset.speedfillOwnerId || `sf_${++saveBtnOwnerCounter}`;
+    container.dataset.speedfillOwnerId = ownerId;
     container.dataset.speedfillSaveInjected = 'true';
 
     const btn = document.createElement('button');
     btn.className = 'speedfill-save-btn';
     btn.type = 'button';
+    btn.dataset.speedfillOwner = ownerId;
     btn.innerHTML = '💾 Save to SpeedFill';
 
     btn.addEventListener('click', (e) => {
@@ -1791,6 +1835,16 @@
 
       if (!isTargetInApplyContext(target)) return;
 
+      // Catch clicks on calendar / datepicker triggers or day cells inside a question wrapper so date selections auto-learn
+      const calendarEl = target.closest?.('[aria-label*="calendar" i], [aria-label*="date" i], [class*="calendar" i], [class*="datepicker" i], [data-testid*="calendar" i], [role="gridcell"]');
+      if (calendarEl) {
+        const calWrapper = findQuestionWrapper(calendarEl);
+        if (calWrapper) {
+          const dateInput = calWrapper.querySelector?.('input[type="date"], input[type="text"], input:not([type])');
+          if (dateInput) markFieldAndWrapperUserEdited(dateInput);
+        }
+      }
+
       // Catch clicks on wrapped radio/checkbox labels or styled option cards
       const choiceInput = resolveChoiceInputFromClickTarget(target);
       if (choiceInput) {
@@ -1852,9 +1906,9 @@
     // 3. Checkbox groups (Shifts, Agreements, Eligibility)
     filledCount += handleCheckboxGroups(container, prof);
 
-    // 4. Text inputs, email, tel, number, textarea
+    // 4. Text inputs, email, tel, number, url, date, textarea
     const inputs = container.querySelectorAll(
-      'input[type="text"], input[type="email"], input[type="tel"], input[type="number"], input:not([type]), textarea'
+      'input[type="text"], input[type="email"], input[type="tel"], input[type="number"], input[type="url"], input[type="date"], input:not([type]), textarea'
     );
 
     inputs.forEach(input => {
@@ -2008,8 +2062,9 @@
         await new Promise(r => setTimeout(r, 1500));
         if (isApplicationSubmitted(container)) {
           await reportApplicationSubmitted();
+          return { handled: true, action: 'submitted', filled };
         }
-        return { handled: true, action: 'submitted', filled };
+        return { handled: true, action: 'submit_pending', filled };
       }
     }
 
