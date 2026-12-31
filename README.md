@@ -3,7 +3,7 @@
 **An autonomous, local-first Chrome & Brave extension (Manifest V3) that filters Indeed postings, verifies external company job descriptions before saving, drives multi-step SmartApply wizards across tabs, and auto-learns screening Q&A rules as you apply.**
 
 ![Manifest V3](https://img.shields.io/badge/Manifest-V3-2557a7?style=flat-square)
-![Version](https://img.shields.io/badge/Version-v1.3.5-10b981?style=flat-square)
+![Version](https://img.shields.io/badge/Version-v1.3.6-10b981?style=flat-square)
 ![JavaScript](https://img.shields.io/badge/JavaScript-Vanilla%20ES6%2B-f7df1e?style=flat-square&logo=javascript&logoColor=111)
 ![Browsers](https://img.shields.io/badge/Browsers-Chrome%20%7C%20Brave-4285f4?style=flat-square&logo=googlechrome&logoColor=fff)
 ![Build Step](https://img.shields.io/badge/Build%20Step-None-6b7280?style=flat-square)
@@ -23,9 +23,10 @@ Automating job applications sounds like a 50-line script that clicks "Apply" and
 
 | Metric | Value | Source |
 | :--- | :--- | :--- |
-| **Extension Version** | `v1.3.5` (Manifest V3) | `manifest.json` |
-| **Recorded Releases** | 37 releases (`v0.1.0` → `v1.3.5`) | `CHANGELOG.md` |
-| **Core JS Footprint** | 9,209 lines across 5 modules | `scripts/*.js`, `popup/popup.js` |
+| **Extension Version** | `v1.3.6` (Manifest V3) | `manifest.json` |
+| **Recorded Releases** | 38 releases (`v0.1.0` → `v1.3.6`) | `CHANGELOG.md` |
+| **Core JS Footprint** | 9,430 lines across 5 modules | `scripts/*.js`, `popup/popup.js` |
+| **Automated Unit Tests** | 17 zero-dependency Node tests (`node tests/run-tests.js`) | `tests/run-tests.js` |
 | **Popup Dashboard** | 5 tabs (`Auto-Apply`, `Rules & Filters`, `Saved`, `Logs`, `Profile`) | `popup/popup.html` |
 | **Default Seed Q&A Rules** | 7 screening templates (extensible via auto-learning) | `data/default_profile.json` |
 | **External Dependencies** | 0 (pure HTML, CSS, Vanilla JS, Chrome MV3 APIs) | `manifest.json` |
@@ -255,7 +256,7 @@ function getPaneJobKey(container, doc = document) {
 - **DOM selector dependency:** Indeed and third-party ATS platforms periodically change their markup or iframe structure, which may require updating selectors in `scripts/applier.js`, `scripts/form-filler.js`, or `scripts/background.js`.
 - **No CAPTCHA bypassing:** When Cloudflare, reCAPTCHA, or login walls appear, the extension intentionally pauses and notifies you to resolve them manually.
 - **Local-only storage:** All profiles, learned rules, logs, and job lists live inside `chrome.storage.local` in your browser profile—no backend server, cloud sync, or telemetry is used.
-- **Manual browser testing:** There is no automated CI test runner or Node build pipeline in this repository; changes are validated directly by reloading the unpacked extension in Chrome/Brave.
+- **Manual browser testing + Node unit tests:** Run `node tests/run-tests.js` for fast regression checks on core parsers, matchers, and background storage handlers (zero dependencies); DOM/live-tab behavior is validated by reloading the unpacked extension in Chrome/Brave.
 
 ---
 
@@ -263,9 +264,11 @@ function getPaneJobKey(container, doc = document) {
 
 ```text
 Indeed-Auto-Applier/
-├── manifest.json              # MV3 manifest (v1.3.5), permissions & content script wiring
-├── CHANGELOG.md               # Chronological ledger of 37 releases (v0.1.0 → v1.3.5)
+├── manifest.json              # MV3 manifest (v1.3.6), permissions & content script wiring
+├── CHANGELOG.md               # Chronological ledger of 38 releases (v0.1.0 → v1.3.6)
 ├── README.md                  # Project overview & setup guide
+├── tests/
+│   └── run-tests.js           # Zero-dependency Node unit test suite (17 checks)
 ├── data/
 │   └── default_profile.json   # Starter profile, default settings & 7 screening Q&A rules
 ├── icons/                     # Extension icons (16px, 48px, 128px)

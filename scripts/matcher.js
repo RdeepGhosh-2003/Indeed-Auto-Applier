@@ -97,7 +97,8 @@
         'please share your expected salary', 'share your expected salary',
         'what is your expected salary', 'expected annual salary', 'expected monthly salary'
       ], path: 'work.targetRole.expectedSalary' },
-    { keys: ['notice period', 'how soon can you start', 'notice'], path: 'work.targetRole.noticePeriod' },
+    // Specific compound keys (bare 'notice', 'qualification', 'degree' live in Pass 3 fallback)
+    { keys: ['notice period', 'how soon can you start'], path: 'work.targetRole.noticePeriod' },
 
     // Current Role (Specific compound keys)
     { keys: ['current job title', 'present position', 'recent job title', 'current role'], path: 'work.currentRole.jobTitle' },
@@ -119,7 +120,7 @@
     { keys: ['linkedin profile', 'linkedin url', 'personal website', 'portfolio website'], path: 'personal.linkedin' },
 
     // Education (Specific compound keys)
-    { keys: ['highest qualification', 'highest degree', 'education level', 'qualification', 'degree'], path: 'education.degree' },
+    { keys: ['highest qualification', 'highest degree', 'education level'], path: 'education.degree' },
     { keys: ['field of study', 'stream', 'specialization'], path: 'education.major' },
     { keys: ['graduation year', 'year of completion', 'passing year'], path: 'education.graduationYear' },
 
@@ -179,7 +180,7 @@
     }
 
     // Fallback if application question elements exist on the page
-    if (document.querySelector('.ia-Questions-item, [data-testid*="ia-"], .ia-BasePage, div[class*="ia-"]')) {
+    if (document.querySelector('.ia-Questions-item, [data-testid^="ia-"], .ia-BasePage, div[class^="ia-"], div[class*=" ia-"]')) {
       const mainEl = document.querySelector('main, #ia-container, [role="main"]');
       if (mainEl && (mainEl.offsetWidth > 0 || mainEl.offsetHeight > 0)) return mainEl;
       return document.body;
@@ -411,6 +412,9 @@
       if (key === 'degree' && /\b360[\s-]*degree\b/i.test(text)) {
         return true;
       }
+      if (key === 'website' && /\b(?:company|employer|organization|organisation|client|business|firm|reference|corporate|current)\s+website\b/i.test(text)) {
+        return true;
+      }
       return false;
     };
 
@@ -534,16 +538,27 @@
    */
   function isApplyWizardUrl(url) {
     if (!url) return false;
-    const lower = String(url).toLowerCase();
-    return (
-      lower.includes('smartapply.indeed.com') ||
-      lower.includes('indeedapply.com') ||
-      lower.includes('ia.indeed.com') ||
-      lower.includes('secure.indeed.com') ||
-      lower.includes('/beta/indeedapply') ||
-      lower.includes('/post-apply') ||
-      /https?:\/\/[^/]*indeed\.com\/apply(?:\/|\?|$)/i.test(lower)
-    );
+    try {
+      const parsed = new URL(String(url));
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+      const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+      const path = parsed.pathname.toLowerCase();
+      if (
+        host === 'smartapply.indeed.com' ||
+        host === 'ia.indeed.com' ||
+        host === 'secure.indeed.com' ||
+        host === 'indeedapply.com' ||
+        host.endsWith('.indeedapply.com')
+      ) {
+        return true;
+      }
+      if (host === 'indeed.com' || host.endsWith('.indeed.com')) {
+        return /^\/(?:beta\/indeedapply|post-apply|apply)(?:\/|$)/i.test(path);
+      }
+      return false;
+    } catch (_) {
+      return false;
+    }
   }
 
   /**

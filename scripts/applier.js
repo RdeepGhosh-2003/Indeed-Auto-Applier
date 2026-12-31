@@ -171,7 +171,7 @@
 
     if (lower.includes('₹') || lower.includes('inr') || /\brs\.?\b/.test(lower) || /\bl\.?p\.?a\.?\b/.test(lower) || /\blakhs?\b/.test(lower) || /\blacs?\b/.test(lower) || /\b\d+(?:\.\d+)?\s*l\s*(?:per\s*(?:annum|year)|\/\s*(?:yr|year|annum)|p\.?a\.?)\b/.test(lower)) {
       const lpaVals = [];
-      const lpaRe = /(\d+(?:\.\d+)?)\s*(?:(?:-|to|~)\s*(\d+(?:\.\d+)?))?\s*(?:l\.?p\.?a\.?|lakhs?(?:\s*p\.?a\.?|\s*per\s*(?:annum|year))?|lacs?(?:\s*p\.?a\.?|\s*per\s*(?:annum|year))?|l\s*(?:per\s*(?:annum|year)|\/\s*(?:yr|year|annum)|p\.?a\.?))(?![a-z0-9_])/gi;
+      const lpaRe = /(?:₹|inr|rs\.?)?\s*(\d+(?:\.\d+)?)\s*(?:l\s*)?(?:(?:-|to|~)\s*(?:₹|inr|rs\.?)?\s*(\d+(?:\.\d+)?))?\s*(?:l\.?p\.?a\.?|lakhs?(?:\s*p\.?a\.?|\s*per\s*(?:annum|year))?|lacs?(?:\s*p\.?a\.?|\s*per\s*(?:annum|year))?|l\s*(?:per\s*(?:annum|year)|\/\s*(?:yr|year|annum)|p\.?a\.?))(?![a-z0-9_])/gi;
       let lm;
       while ((lm = lpaRe.exec(lower)) !== null) {
         const a = parseFloat(lm[1]);
@@ -191,24 +191,29 @@
         .replace(/\(\s*(?:19|20)\d{2}\s*\)/g, ' ');
 
       const monthlyRe = /\b(?:month|monthly|pm|mo)(?![a-z0-9_])|(?<![a-z0-9_])p\.m\.?(?![a-z0-9_])|per\s+month|\/\s*mo(?![a-z0-9_])|\/\s*month(?![a-z0-9_])/;
-      const yearlyRe = /\b(?:year|yearly|yr|annum)(?![a-z0-9_])|(?<![a-z0-9_])(?:l\.?p\.?a\.?|p\.?a\.?)(?![a-z0-9_])|\/\s*yr(?![a-z0-9_])|\/\s*year(?![a-z0-9_])/;
+      const yearlyRe = /\b(?:year|yearly|yr|annum|annual(?:ly)?)(?![a-z0-9_])|(?<![a-z0-9_])(?:l\.?p\.?a\.?|p\.?a\.?)(?![a-z0-9_])|\/\s*yr(?![a-z0-9_])|\/\s*year(?![a-z0-9_])/;
+      const weeklyRe = /\b(?:week|weekly|wk)(?![a-z0-9_])|per\s+week|\/\s*wk(?![a-z0-9_])|\/\s*week(?![a-z0-9_])/;
       const dailyRe = /\b(?:day|daily)(?![a-z0-9_])|per\s+day|\/\s*day(?![a-z0-9_])/;
       const hourlyRe = /\b(?:hour|hourly|hr)(?![a-z0-9_])|per\s+hour|\/\s*hr(?![a-z0-9_])|\/\s*hour(?![a-z0-9_])/;
 
       const isExplicitYearly = yearlyRe.test(scrubbed);
       const isExplicitMonthly = monthlyRe.test(scrubbed);
+      const isExplicitWeekly = weeklyRe.test(scrubbed);
       const isExplicitDaily = dailyRe.test(scrubbed);
       const isExplicitHourly = hourlyRe.test(scrubbed);
 
-      const unitForContext = (afterText, fallbackMixed) => {
-        if (fallbackMixed) {
+      const unitForContext = (afterText, isMixed) => {
+        if (isMixed) {
           if (monthlyRe.test(afterText)) return 'monthly';
           if (yearlyRe.test(afterText)) return 'yearly';
+          if (weeklyRe.test(afterText)) return 'weekly';
           if (dailyRe.test(afterText)) return 'daily';
           if (hourlyRe.test(afterText)) return 'hourly';
+          return 'auto';
         }
-        if (isExplicitYearly && !isExplicitMonthly) return 'yearly';
-        if (isExplicitMonthly && !isExplicitYearly) return 'monthly';
+        if (isExplicitYearly) return 'yearly';
+        if (isExplicitMonthly) return 'monthly';
+        if (isExplicitWeekly) return 'weekly';
         if (isExplicitDaily) return 'daily';
         if (isExplicitHourly) return 'hourly';
         return 'auto';
@@ -216,26 +221,28 @@
 
       const toMonthly = (val, unit = 'auto') => {
         if (unit === 'yearly') return Math.round(val / 12);
-        if (unit === 'monthly') return val;
-        if (unit === 'daily') return val * 22;
-        if (unit === 'hourly') return val * 176;
-        if (val >= 10000 && val <= 80000) return val;
+        if (unit === 'monthly') return Math.round(val);
+        if (unit === 'weekly') return Math.round(val * 4.33);
+        if (unit === 'daily') return Math.round(val * 22);
+        if (unit === 'hourly') return Math.round(val * 176);
+        if (val >= 10000 && val <= 80000) return Math.round(val);
         if (val > 80000) return Math.round(val / 12);
-        return val;
+        return Math.round(val);
       };
 
-      const periodCount = [isExplicitMonthly, isExplicitYearly, isExplicitDaily, isExplicitHourly].filter(Boolean).length;
+      const periodCount = [isExplicitMonthly, isExplicitYearly, isExplicitWeekly, isExplicitDaily, isExplicitHourly].filter(Boolean).length;
       const isMixedPeriod = periodCount >= 2;
       const kVals = [];
       const kRe = /(\d+(?:\.\d+)?)\s*k\b/gi;
+      const kRanges = [];
       let km;
       while ((km = kRe.exec(scrubbed)) !== null) {
+        // Always record span so numRe never parses digits inside "401k" or "5k"
+        kRanges.push([km.index, km.index + km[0].length]);
+        if (km[0].toLowerCase().replace(/\s+/g, '') === '401k') continue;
         const val = parseFloat(km[1]) * 1000;
         const nearAfter = scrubbed.slice(km.index + km[0].length, km.index + km[0].length + 22);
         if (Number.isFinite(val) && val > 100) kVals.push(toMonthly(val, unitForContext(nearAfter, isMixedPeriod)));
-      }
-      if (kVals.length > 0) {
-        return { minMonthly: Math.min(...kVals), maxMonthly: Math.max(...kVals) };
       }
 
       const numRe = /\d+(?:\.\d+)?/g;
@@ -243,6 +250,8 @@
       const minTokenVal = isExplicitHourly ? 10 : 100;
       let nm;
       while ((nm = numRe.exec(scrubbed)) !== null) {
+        // Skip numbers already captured as part of a "k" token (e.g., "5" in "5k")
+        if (kRanges.some(([s, e]) => nm.index >= s && nm.index < e)) continue;
         const n = parseFloat(nm[0]);
         if (!Number.isFinite(n) || n < minTokenVal) continue;
         // Skip standalone 4-digit calendar years (e.g. 2025/2026) when not directly prefixed by currency
@@ -251,11 +260,14 @@
           continue;
         }
         const nearAfter = scrubbed.slice(nm.index + nm[0].length, nm.index + nm[0].length + 24);
-        monthlyVals.push(toMonthly(Math.round(n), unitForContext(nearAfter, isMixedPeriod)));
+        monthlyVals.push(toMonthly(n, unitForContext(nearAfter, isMixedPeriod)));
       }
-      if (monthlyVals.length === 0) return null;
 
-      return { minMonthly: Math.min(...monthlyVals), maxMonthly: Math.max(...monthlyVals) };
+      // Prefer non-k currency numbers if present (avoid "+ 5k bonus" dropping ₹25,000-₹30,000 salary)
+      const chosenVals = monthlyVals.length > 0 ? monthlyVals : kVals;
+      if (chosenVals.length === 0) return null;
+
+      return { minMonthly: Math.min(...chosenVals), maxMonthly: Math.max(...chosenVals) };
     }
 
     return null;
@@ -412,17 +424,21 @@
       const { clauseStart, clauseEnd } = getClauseBounds(norm, m.index, m.index + matched.length);
       const before = norm.slice(Math.max(clauseStart, m.index - 40), m.index);
       const after = norm.slice(m.index + matched.length, Math.min(clauseEnd, m.index + matched.length + 45));
-      if (/\b(?:no|not|non|never|without)[\s-]+(?:a[\s-]+|an[\s-]+|any[\s-]+)?$/i.test(before)) continue;
+      if (/\b(?:no|not|non|never|without)[\s-]+(?:(?:a|an|any|fully|completely|100%)[\s-]+)*$/i.test(before)) continue;
       if (/^\s*[:\-]\s*(?:no|none|false|n\/a|not\s+(?:available|allowed|applicable))\b/i.test(after)) continue;
       if (/^\s*(?:is|are|will\s+be|has\s+been)?\s*(?:not|no\s+longer|isn'?t|aren'?t)\s+(?:available|allowed|offered|permitted|possible|applicable|considered|eligible|supported)\b/i.test(after)) continue;
       if (/^\s*(?:applicants?|candidates?)\s+(?:will\s+|are\s+)?not\s+(?:be\s+)?(?:considered|eligible|accepted)\b/i.test(after)) continue;
       if (/^\s*(?:option\s+)?(?:unavailable|discontinued|disabled)\b/i.test(after)) continue;
 
+      // Reject partial/hybrid/temporary qualifiers for remote, WFH, and work from home (both location and JD)
+      if (/\b(?:occasional(?:ly)?|partial(?:ly)?|limited|sometimes|rarely|temporar(?:y|ily)|hybrid[\s\-/]*(?:\(\s*)?|\d+\s*days?(?:\s+a\s+week|\s*\/\s*week|\s+per\s+week)?)\s*$/i.test(before)) {
+        continue;
+      }
+      if (/^\s*(?:\(\s*(?:occasional(?:ly)?|partial(?:ly)?|limited|temporary|hybrid|\d+\s*days?|on\s+\w+days?)|\d+\s*days?(?:\s+a\s+week|\s*\/\s*week|\s+per\s+week)?\b|on\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)s?\b)/i.test(after)) {
+        continue;
+      }
+
       if (!isLocationField && /^remote$/i.test(matched)) {
-        // Ignore partial/occasional hybrid remote mentions in prose descriptions
-        if (/\b(?:occasional(?:ly)?|partial(?:ly)?|limited|sometimes|rarely|\d+\s*days?(?:\s+a\s+week|\s*\/\s*week|\s+per\s+week)?)\s+$/i.test(before)) {
-          continue;
-        }
         // Ignore incidental technical/organizational mentions of "remote" in prose descriptions
         if (/^\s*(?:teams?|colleagues?|coworkers?|co-workers?|peers?|stakeholders?|members?|staff|workers?|workforce|employees?|users?|customers?|clients?|vendors?|partners?|managers?|leadership|desktop|access|support|troubleshooting|monitoring|servers?|systems?|devices?|machines?|databases?|infrastructure|networks?|connectivity|sites?|offices?|locations?|branches?|sensing|control|diagnostics?|administration|management|deployments?|backups?|sessions?|logging|storage|repositories?|repos?|apis?|calls?|interviews?|assessments?|onboarding|training|meetings?|learning|applicants?|candidates?)\b/i.test(after)) {
           continue;
@@ -448,7 +464,9 @@
     const isIndianCityTarget = isIndiaTarget || targetTokens.some(t =>
       /\b(?:bangalore|bengaluru|mumbai|pune|hyderabad|chennai|kolkata|delhi|ncr|gurgaon|gurugram|noida|ahmedabad|jaipur|kochi|cochin|indore|bhubaneswar|chandigarh|coimbatore|nagpur|lucknow|thiruvananthapuram|trivandrum|visakhapatnam|vizag|surat|vadodara|mysore|mysuru|mangalore)\b/i.test(t)
     );
-    const locForUsCheck = locNorm.replace(/\b(?:join|with|contact|follow|for|reach|tell|meet|email|call)\s+US\b/gi, ' ');
+    const locForUsCheck = locNorm
+      .replace(/\b(?:JOIN|WITH|CONTACT|FOLLOW|REACH|TELL|MEET|EMAIL|CALL)\s+US\b/g, ' ')
+      .replace(/\bsupporting\s+US\s+(?:clients?|customers?|teams?|accounts?|markets?|operations?)\b/gi, ' ');
     const hasForeignUsCode = foreignUsAbbrRe.test(locForUsCheck);
     const hasForeignStateOrCity = /,\s*(?:AL|AK|AZ|CA|CO|CT|DE|FL|HI|ID|IL|IA|KS|KY|ME|MD|MA|MI|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|PA|RI|SC|SD|TX|UT|VT|VA|WA|WV|WI|WY|DC|ON|BC|QC|AB|NSW|VIC)\b/.test(locNorm) ||
       /\b(?:houston|austin|dallas|chicago|seattle|boston|new york|san francisco|los angeles|toronto|vancouver|london|sydney|melbourne|dublin)\b/i.test(locLower);
@@ -1497,6 +1515,7 @@
     const maxIterations = 90;
     let iteration = 0;
     let consecutiveStuckSteps = 0;
+    let submitPendingCount = 0;
     let openedFallbackTab = false;
     let loggedTabMode = false;
     let loggedAuthNotice = false;
@@ -1602,17 +1621,23 @@
       // 2. If not handled locally and an iframe is present, broadcast to active application subframes
       if (!handled && iframes.length > 0) {
         try {
+          const forwardTimeoutMs = Math.max(6000, (settings?.stepDelayMs || 1500) + 4000);
           const response = await sendMessageAsync({
             action: 'FORWARD_TO_ACTIVE_TAB',
             message: { action: 'IA_FILL_AND_ADVANCE', profile, settings }
-          }, 3000);
+          }, forwardTimeoutMs);
 
           if (response && response.handled) {
             if (response.action === 'submitted') {
               log('🎉 Application submitted in application frame!', 'success');
               return { success: true };
             } else if (response.action === 'submit_pending') {
-              log('⏳ Submitted application in frame; waiting for confirmation...', 'info');
+              submitPendingCount++;
+              if (submitPendingCount >= 5) {
+                log('⚠️ Submitted in frame, but confirmation did not appear after multiple checks.', 'warning');
+                return { success: false, reason: 'unresolved_fields' };
+              }
+              log(`⏳ Submitted application in frame; waiting for confirmation (${submitPendingCount}/5)...`, 'info');
               await sleep(2000);
               handled = true;
             } else if (response.action === 'captcha_detected') {
@@ -1804,17 +1829,27 @@
     const companyEl = scope.querySelector('div[data-testid="inlineHeader-companyName"], [data-company-name="true"], [data-testid="company-name"], .companyName');
     const locationEl = scope.querySelector('div[data-testid="inlineHeader-companyLocation"], [data-testid="text-location"], .companyLocation');
     const pickSalaryText = (...roots) => {
-      const salarySelector = 'div[data-testid="job-salary-snippet"], #salaryInfoAndJobType, .salary-snippet-container, [data-testid*="salary" i], div[data-testid="attribute_snippet_testid"]';
+      const prioritySelectors = [
+        '#salaryInfoAndJobType',
+        'div[data-testid="job-salary-snippet"]',
+        '.salary-snippet-container',
+        '[data-testid*="salary" i]',
+        'div[data-testid="attribute_snippet_testid"]'
+      ];
+      const noiseClosest = '[data-testid*="similar" i], [class*="SimilarJobs" i], [id*="similar" i], [data-testid*="related" i], [data-testid*="recommend" i], [class*="RelatedJobs" i], .tapItem';
       let fallbackCandidate = '';
       for (const root of roots) {
         if (!root || typeof root.querySelectorAll !== 'function') continue;
-        const nodes = Array.from(root.querySelectorAll(salarySelector));
-        for (const el of nodes) {
-          const txt = (el.textContent || '').trim();
-          if (!txt) continue;
-          if (parseMonthlySalary(txt)) return txt;
-          if (!fallbackCandidate && /[₹]|\b(?:inr|rs\.?|l\.?p\.?a\.?|lakhs?|lacs?|salary|ctc|per\s+(?:month|year|annum|hour|day))\b/i.test(txt)) {
-            fallbackCandidate = txt;
+        for (const sel of prioritySelectors) {
+          const nodes = Array.from(root.querySelectorAll(sel));
+          for (const el of nodes) {
+            if (root !== el && el.closest?.(noiseClosest)) continue;
+            const txt = (el.textContent || '').trim();
+            if (!txt) continue;
+            if (parseMonthlySalary(txt)) return txt;
+            if (!fallbackCandidate && /[₹]|\b(?:inr|rs\.?|l\.?p\.?a\.?|lakhs?|lacs?|salary|ctc|per\s+(?:month|year|annum|hour|day|week))\b/i.test(txt)) {
+              fallbackCandidate = txt;
+            }
           }
         }
       }
@@ -2214,22 +2249,28 @@
     if (isRunning || isStartingCrawl) return;
     isStartingCrawl = true;
 
-    // Guard: Verify this tab is the single designated session tab (prevents multi-tab clashing)
-    let auth = { isAllowed: true };
+    // Guard: Verify this tab is the single designated session tab (fail closed on timeout/error)
+    let auth = { isAllowed: false, reason: 'auth_check_pending' };
     try {
       auth = await new Promise(resolve => {
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (!settled) { settled = true; resolve({ isAllowed: false, reason: 'auth_timeout' }); }
+        }, 5000);
         chrome.runtime.sendMessage({ action: 'CHECK_CRAWLER_TAB' }, resp => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
           if (chrome.runtime.lastError) {
             console.warn('[Auto-Applier] CHECK_CRAWLER_TAB error:', chrome.runtime.lastError.message);
-            resolve({ isAllowed: true });
+            resolve({ isAllowed: false, reason: 'auth_error' });
           } else {
-            resolve(resp || { isAllowed: true });
+            resolve(resp || { isAllowed: false, reason: 'auth_empty' });
           }
         });
-        setTimeout(() => resolve({ isAllowed: true }), 5000);
       });
     } catch (_) {
-      auth = { isAllowed: true };
+      auth = { isAllowed: false, reason: 'auth_error' };
     } finally {
       isStartingCrawl = false;
     }

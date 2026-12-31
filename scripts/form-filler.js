@@ -18,7 +18,10 @@
   let lastSubmitClickAt = 0;
   let lastUserActivityAt = Date.now();
   let lastReportedProgressKey = '';
-  let lastObservedApplyKey = '';
+  let lastObservedSessionKey = '';
+  let lastObservedTitle = '';
+  let lastTopLevelSettings = null;
+  let lastActiveCalendarEl = null;
   let consecutiveStuckPolls = 0;
   let postSubmitWatchTimer = null;
   const originalDocumentTitle = document.title || 'Indeed Job Application';
@@ -27,11 +30,8 @@
     if (!sessionKey) return;
     const isRealTitle = Boolean(title && title !== 'Unknown Role');
     const isRealCompany = Boolean(company && company !== 'Unknown Company');
-    const prevParts = lastObservedApplyKey ? lastObservedApplyKey.split('|') : [];
-    const prevSession = prevParts[0] || '';
-    const prevTitle = prevParts[1] || '';
-    const sessionChanged = Boolean(prevSession && prevSession !== sessionKey);
-    const titleChanged = Boolean(prevTitle && prevTitle !== 'Unknown Role' && isRealTitle && prevTitle !== title);
+    const sessionChanged = Boolean(lastObservedSessionKey && lastObservedSessionKey !== sessionKey);
+    const titleChanged = Boolean(lastObservedTitle && lastObservedTitle !== 'Unknown Role' && isRealTitle && lastObservedTitle !== title);
     if (sessionChanged || titleChanged) {
       hasReportedApplication = false;
       hasReportedStuck = false;
@@ -43,8 +43,8 @@
       }
       consecutiveStuckPolls = 0;
     }
-    const storedTitle = isRealTitle ? title : (sessionChanged ? 'Unknown Role' : (prevTitle || 'Unknown Role'));
-    lastObservedApplyKey = `${sessionKey}|${storedTitle}`;
+    lastObservedSessionKey = sessionKey;
+    lastObservedTitle = isRealTitle ? title : (sessionChanged ? 'Unknown Role' : (lastObservedTitle || 'Unknown Role'));
   }
 
   function getApplySessionKey() {
@@ -76,13 +76,12 @@
 
   function isApplyPageContext(container) {
     if (isApplyWizardUrl()) return true;
-    if (window !== window.top && container) return true;
     if (!container || container === document || container === document.body) {
       return Boolean(document.querySelector('[data-testid="ia-container"], #ia-container, [data-testid="ia-SuccessView"], .ia-SuccessView, [data-testid="ia-Confirmation"], .ia-Confirmation'));
     }
     if (container.matches) {
       return container.matches('[data-testid="ia-container"], #ia-container, [data-testid="ia-modal"], [data-testid="ia-JobApplication"], [data-testid*="smartapply"], .ia-BasePage, .ia-Container, .ia-SuccessView, .ia-Confirmation, .ia-Questions, form[action*="apply"]') ||
-        Boolean(container.querySelector('.ia-Questions-item, [data-testid*="ia-"], [data-testid="ia-SuccessView"], [data-testid="ia-Confirmation"], form[action*="apply"]'));
+        Boolean(container.querySelector('.ia-Questions-item, [data-testid^="ia-"], [data-testid="ia-SuccessView"], [data-testid="ia-Confirmation"], form[action*="apply"]'));
     }
     return false;
   }
@@ -100,31 +99,38 @@
     });
   }
 
+  function mergeProfileWithSettings(rawProfile, topLevelSettings) {
+    if (!rawProfile) return null;
+    const base = rawProfile.autoApplierSettings || {};
+    const merged = { ...rawProfile };
+    if (topLevelSettings && typeof topLevelSettings === 'object') {
+      merged.autoApplierSettings = Object.assign({}, base, topLevelSettings);
+    } else {
+      merged.autoApplierSettings = Object.assign({}, base);
+    }
+    return merged;
+  }
+
   function loadProfile(callback) {
     chrome.storage.local.get(['userProfile', 'autoApplierSettings'], (res) => {
-      const prof = res?.userProfile ? { ...res.userProfile } : null;
-      if (prof) {
-        if (res?.autoApplierSettings) {
-          prof.autoApplierSettings = Object.assign({}, prof.autoApplierSettings || {}, res.autoApplierSettings);
-        }
+      if (res && Object.prototype.hasOwnProperty.call(res, 'autoApplierSettings')) {
+        lastTopLevelSettings = res.autoApplierSettings || null;
       }
-      activeProfile = prof;
+      activeProfile = mergeProfileWithSettings(res?.userProfile || null, lastTopLevelSettings);
       if (callback) callback(activeProfile);
     });
   }
 
   chrome.storage.onChanged.addListener((changes, namespace) => {
     if (namespace === 'local') {
-      if (changes.userProfile) {
-        const prevSettings = activeProfile?.autoApplierSettings;
-        const nextProf = changes.userProfile.newValue ? { ...changes.userProfile.newValue } : null;
-        if (nextProf && prevSettings) {
-          nextProf.autoApplierSettings = Object.assign({}, nextProf.autoApplierSettings || {}, prevSettings);
+      if (changes.autoApplierSettings) {
+        lastTopLevelSettings = changes.autoApplierSettings.newValue || null;
+        if (activeProfile) {
+          activeProfile = mergeProfileWithSettings(activeProfile, lastTopLevelSettings);
         }
-        activeProfile = nextProf;
       }
-      if (changes.autoApplierSettings && activeProfile) {
-        activeProfile.autoApplierSettings = Object.assign({}, activeProfile.autoApplierSettings || {}, changes.autoApplierSettings.newValue || {});
+      if (changes.userProfile) {
+        activeProfile = mergeProfileWithSettings(changes.userProfile.newValue || null, lastTopLevelSettings);
       }
     }
   });
@@ -242,29 +248,34 @@
     } catch (_) {}
   }
 
-  // Detect whether an input is a date picker field
+  // Detect whether an input is a date picker field (boundary-safe to avoid candidate/update/validate)
   function isDateField(el) {
     if (!el) return false;
     if (el.type === 'date') return true;
-    if (el.getAttribute('aria-haspopup') === 'dialog' || el.getAttribute('aria-haspopup') === 'true') return true;
+    const dateTokenRe = /(?:\bdate\b|datepicker|date[-_]?(?:of|picker|input|field|value|birth|start)|calendar)/i;
 
     const id = (el.id || '').toLowerCase();
     const name = (el.name || '').toLowerCase();
     const placeholder = (el.placeholder || '').toLowerCase();
-    const cls = (el.className || '').toLowerCase();
-    const ariaLabel = (el.getAttribute('aria-label') || '').toLowerCase();
+    const cls = (el.className || '').toString().toLowerCase();
+    const ariaLabel = (el.getAttribute?.('aria-label') || '').toLowerCase();
 
-    if (placeholder.includes('yyyy') || placeholder.includes('dd/mm') || placeholder.includes('mm/dd') || placeholder.includes('date') || placeholder.includes('select date')) return true;
-    if (id.includes('date') || name.includes('date') || cls.includes('date') || cls.includes('datepicker') || cls.includes('calendar')) return true;
-    if (ariaLabel.includes('date') || ariaLabel.includes('calendar')) return true;
+    if (placeholder.includes('yyyy') || placeholder.includes('dd/mm') || placeholder.includes('mm/dd') || placeholder.includes('select date')) return true;
+    if (dateTokenRe.test(placeholder) || dateTokenRe.test(id) || dateTokenRe.test(name) || dateTokenRe.test(cls) || dateTokenRe.test(ariaLabel)) return true;
 
-    const parent = el.closest('.ia-Questions-item, [class*="FormGroup"], div[class*="Question"]') || el.parentElement;
-    if (parent) {
-      const hasCalBtn = parent.querySelector('button[aria-label*="calendar" i], button[aria-label*="date" i], [class*="calendar" i], [data-testid*="calendar" i], svg[class*="calendar" i], [aria-haspopup="dialog"]');
+    const parent = el.closest?.('.ia-Questions-item, [class*="FormGroup"], div[class*="Question"]') || el.parentElement;
+    if (parent && parent.querySelector) {
+      const hasCalBtn = Array.from(parent.querySelectorAll('button, [class*="calendar" i], [data-testid*="calendar" i], svg[class*="calendar" i]')).some(node => {
+        const al = (node.getAttribute?.('aria-label') || '').toLowerCase();
+        const nc = (node.className || '').toString().toLowerCase();
+        const tid = (node.getAttribute?.('data-testid') || '').toLowerCase();
+        return /calendar|datepicker|\bdate\b/i.test(`${al} ${nc} ${tid}`);
+      });
       if (hasCalBtn) return true;
+      if (el.getAttribute?.('aria-haspopup') === 'dialog' && /date|calendar|available|start/i.test(parent.textContent || '')) return true;
       const header = parent.querySelector('legend, h1, h2, h3, h4, label, [class*="label"], [class*="title"], p');
       if (header) {
-        const txt = header.textContent.toLowerCase();
+        const txt = (header.textContent || '').toLowerCase();
         if ((txt.includes('when are you available') || txt.includes('start date') || txt.includes('earliest date')) && parent.querySelector('button, svg')) {
           return true;
         }
@@ -273,45 +284,68 @@
     return false;
   }
 
-  // Convert text answers (e.g. "Immediate to 15 Days") into valid formatted date string for datepickers
+  // Convert explicit date strings OR relative notice periods (e.g. "Immediate to 15 Days") into formatted dates
   function getValidDateForInput(input, preferredValue) {
     const now = new Date();
-    let targetDate = new Date();
+    let targetDate = null;
 
-    const valStr = String(preferredValue || '').toLowerCase().trim();
-    if (valStr.includes('immediate') || valStr.includes('0 day') || valStr.includes('now') || !preferredValue) {
+    const rawStr = String(preferredValue || '').trim();
+    const valStr = rawStr.toLowerCase();
+
+    const formatOut = (d) => {
+      const yyyy = d.getFullYear();
+      const mm = String(d.getMonth() + 1).padStart(2, '0');
+      const dd = String(d.getDate()).padStart(2, '0');
+      const placeholder = (input?.placeholder || '').toLowerCase();
+      if (placeholder.includes('yyyy-mm-dd') || input?.type === 'date') return `${yyyy}-${mm}-${dd}`;
+      if (placeholder.includes('mm/dd') || placeholder.includes('mm-dd')) return `${mm}/${dd}/${yyyy}`;
+      return `${dd}/${mm}/${yyyy}`;
+    };
+
+    const isoMatch = rawStr.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+    if (isoMatch) {
+      const d = new Date(parseInt(isoMatch[1], 10), parseInt(isoMatch[2], 10) - 1, parseInt(isoMatch[3], 10));
+      if (!isNaN(d.getTime())) return formatOut(d);
+    }
+
+    const slashMatch = rawStr.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
+    if (slashMatch) {
+      const a = parseInt(slashMatch[1], 10);
+      const b = parseInt(slashMatch[2], 10);
+      const y = parseInt(slashMatch[3], 10);
+      const placeholder = (input?.placeholder || '').toLowerCase();
+      const isMDY = placeholder.includes('mm/dd') || placeholder.includes('mm-dd') || (b > 12 && a <= 12);
+      const d = isMDY ? new Date(y, a - 1, b) : new Date(y, b - 1, a);
+      if (!isNaN(d.getTime())) return formatOut(d);
+    }
+
+    if (/[a-z]{3,}/i.test(rawStr) && /\d{4}/.test(rawStr)) {
+      const parsedTs = Date.parse(rawStr);
+      if (Number.isFinite(parsedTs)) return formatOut(new Date(parsedTs));
+    }
+
+    if (!rawStr) {
+      return formatOut(now);
+    }
+    if (/\b(?:immediate(?:ly)?|available\s+now|0\s*days?|now)\b/i.test(valStr)) {
       targetDate = now;
     } else {
-      const unitMatch = valStr.match(/(\d+)\s*(months?|mos?|weeks?|wks?|days?)?/i);
+      const unitMatch = valStr.match(/\b(\d+)\s*(months?|mos?|weeks?|wks?|days?)\b/i);
       if (unitMatch) {
         const amount = parseInt(unitMatch[1], 10);
-        const unit = (unitMatch[2] || 'day').toLowerCase();
+        const unit = unitMatch[2].toLowerCase();
         let days = amount;
-        if (unit.startsWith('month') || unit.startsWith('mo')) {
-          days = amount * 30;
-        } else if (unit.startsWith('week') || unit.startsWith('wk')) {
-          days = amount * 7;
-        }
-        if (days > 0 && days <= 365) {
+        if (unit.startsWith('month') || unit.startsWith('mo')) days = amount * 30;
+        else if (unit.startsWith('week') || unit.startsWith('wk')) days = amount * 7;
+        if (days >= 0 && days <= 365) {
           targetDate = new Date(now.getTime() + days * 24 * 60 * 60 * 1000);
         }
       }
     }
 
-    const yyyy = targetDate.getFullYear();
-    const mm = String(targetDate.getMonth() + 1).padStart(2, '0');
-    const dd = String(targetDate.getDate()).padStart(2, '0');
-
-    const placeholder = (input.placeholder || '').toLowerCase();
-    if (placeholder.includes('yyyy-mm-dd') || input.type === 'date') {
-      return `${yyyy}-${mm}-${dd}`;
-    }
-    if (placeholder.includes('mm/dd') || placeholder.includes('mm-dd')) {
-      return `${mm}/${dd}/${yyyy}`;
-    }
-
-    // Default Indian / international format (DD/MM/YYYY)
-    return `${dd}/${mm}/${yyyy}`;
+    // Do not corrupt unrelated values (e.g. "2022" graduation year) into today's date
+    if (!targetDate) return null;
+    return formatOut(targetDate);
   }
 
   function setSelectValue(selectEl, value) {
@@ -411,11 +445,14 @@
           if (!item.keywords || !item.answer) continue;
           if (matchesScreeningRule(questionText, item.keywords)) {
             const ansLower = item.answer.toLowerCase().trim();
-            targetRadio = radios.find(r => {
-              const txt = getRadioLabelText(r, group).trim();
-              if (!txt || !ansLower) return false;
-              return txt === ansLower || (ansLower.length >= 2 && txt.includes(ansLower)) || (txt.length >= 2 && ansLower.includes(txt));
-            });
+            targetRadio = radios.find(r => getRadioLabelText(r, group).trim() === ansLower);
+            if (!targetRadio && ansLower.length >= 2) {
+              const ansRe = new RegExp(`(?<![a-z0-9_])${escapeRegexChar(ansLower)}(?![a-z0-9_])`, 'i');
+              targetRadio = radios.find(r => {
+                const txt = getRadioLabelText(r, group).trim();
+                return txt && ansRe.test(txt);
+              });
+            }
             if (targetRadio) break;
           }
         }
@@ -437,11 +474,12 @@
         });
       }
 
-      // 3. Commute / Relocate fallback
+      // 3. Commute / Relocate fallback (avoid selecting negated options like "No, I cannot relocate")
       if (!targetRadio && window.SpeedFillMatcher?.isOfficeOrCommuteQuestion(questionText)) {
         targetRadio = radios.find(r => {
           const txt = getRadioLabelText(r, group);
-          return txt && (txt.includes('yes') || txt.includes('relocate') || txt.includes('commute'));
+          if (!txt || /\b(?:no|not|cannot|can'?t|unable|unwilling)\b/i.test(txt)) return false;
+          return /\byes\b/i.test(txt) || txt.includes('relocate') || txt.includes('commute');
         });
       }
 
@@ -526,13 +564,16 @@
         if (prof.screening && Array.isArray(prof.screening)) {
           for (const item of prof.screening) {
             if (!item.keywords || !item.answer) continue;
-            if (matchesScreeningRule(questionText, item.keywords) || item.keywords.toLowerCase().includes('shift')) {
+            if (matchesScreeningRule(questionText, item.keywords)) {
               const ansLower = item.answer.toLowerCase().trim();
-              const checkAllFlexible = /\b(?:any|all|flexible)\b/.test(ansLower) || (checkboxes.length === 1 && /\byes\b/.test(ansLower));
+              const isNegatedAns = /\b(?:no|not|cannot|can'?t|never|unable|unwilling)\b/i.test(ansLower);
+              const checkAllFlexible = !isNegatedAns && (/\b(?:any|all|flexible)\b/.test(ansLower) || (checkboxes.length === 1 && /\byes\b/.test(ansLower)));
               checkboxes.forEach(cb => {
                 const label = getCheckboxLabelText(cb, group);
                 if (!label || isBlacklistedShiftLabel(label)) return;
-                if (checkAllFlexible || (ansLower.length >= 2 && (ansLower.includes(label) || label.includes(ansLower)))) {
+                const labelRe = label.length >= 2 ? new RegExp(`(?<![a-z0-9_])${escapeRegexChar(label)}(?![a-z0-9_])`, 'i') : null;
+                const ansRe = ansLower.length >= 2 ? new RegExp(`(?<![a-z0-9_])${escapeRegexChar(ansLower)}(?![a-z0-9_])`, 'i') : null;
+                if (checkAllFlexible || (!isNegatedAns && (label === ansLower || (labelRe && labelRe.test(ansLower)) || (ansRe && ansRe.test(label))))) {
                   if (window.SpeedFillMatcher?.setNativeCheckboxRadio) {
                     window.SpeedFillMatcher.setNativeCheckboxRadio(cb, true);
                   } else {
@@ -854,13 +895,19 @@
         }
 
         const groupText = (group.textContent || '').toLowerCase();
-        const isRequired = group.hasAttribute('aria-required') ||
-                           group.querySelector('[aria-required="true"]') ||
-                           groupText.includes('*') ||
-                           groupText.includes('required') ||
-                           groupText.includes('choose an option') ||
-                           groupText.includes('to continue') ||
-                           group.querySelector('[class*="error" i], [role="alert" i]');
+        const isOptExplicit = /\boptional\b/i.test(groupText) && !group.querySelector('[aria-required="true"]');
+        const hasVisibleError = Array.from(group.querySelectorAll('[class*="error" i], [role="alert" i]'))
+          .some(n => (n.offsetWidth > 0 || n.offsetHeight > 0) && (n.textContent || '').trim().length > 0 && !/\b(?:no[-_\s]?error|error[-_\s]?free)\b/i.test(n.className || ''));
+        const hasRequiredCue = /\brequired\b/i.test(groupText.replace(/\b(?:not|no\s+\w+)\s+required\b/gi, ' '));
+        const isRequired = !isOptExplicit && (
+          group.getAttribute('aria-required') === 'true' ||
+          Boolean(group.querySelector('[aria-required="true"]')) ||
+          groupText.includes('*') ||
+          hasRequiredCue ||
+          groupText.includes('choose an option') ||
+          groupText.includes('to continue') ||
+          hasVisibleError
+        );
 
         if (isRequired) {
           unmatchedCount++;
@@ -972,9 +1019,15 @@
   async function reportApplicationSubmitted() {
     if (hasReportedApplication) return;
     const applyKey = getApplySessionKey();
-    const storageFlag = `ia_speedfill_reported_${applyKey}`;
+    const isGenericPathKey = applyKey === 'default' || applyKey.startsWith('/');
+    const titleSlug = (currentJobTitle && currentJobTitle !== 'Unknown Role')
+      ? currentJobTitle.toLowerCase().replace(/[^a-z0-9]+/g, '_').slice(0, 40)
+      : '';
+    const storageFlag = isGenericPathKey
+      ? (titleSlug ? `ia_speedfill_reported_${applyKey}_${titleSlug}` : '')
+      : `ia_speedfill_reported_${applyKey}`;
     try {
-      if (applyKey !== 'default' && sessionStorage.getItem(storageFlag) === 'true') {
+      if (storageFlag && sessionStorage.getItem(storageFlag) === 'true') {
         hasReportedApplication = true;
         return;
       }
@@ -982,7 +1035,7 @@
 
     hasReportedApplication = true;
     try {
-      if (applyKey !== 'default') sessionStorage.setItem(storageFlag, 'true');
+      if (storageFlag) sessionStorage.setItem(storageFlag, 'true');
     } catch (_) {}
 
     if (window._captchaMonitorInterval) {
@@ -1133,15 +1186,16 @@
     const href = (window.location.href || '').toLowerCase();
     const isPostApplyUrl = isApplyWizardUrl() && (href.includes('post-apply') || href.includes('/confirmation'));
 
-    // Exclude job description panes so job text never triggers false confirmation
+    // Exclude job description panes so job text never triggers false confirmation (regardless of scope)
     let rawText = '';
-    if (scope === document || scope === document.body) {
-      const clone = document.body ? document.body.cloneNode(true) : null;
+    if (scope && typeof scope.cloneNode === 'function') {
+      const targetNode = (scope === document) ? document.body : scope;
+      const clone = targetNode ? targetNode.cloneNode(true) : null;
       if (clone) {
-        clone.querySelectorAll('#jobDescriptionText, .jobsearch-jobDescriptionText, #jobsearch-ViewjobPaneWrapper, .job_seen_beacon').forEach(el => el.remove());
+        clone.querySelectorAll?.('#jobDescriptionText, .jobsearch-jobDescriptionText, #jobsearch-ViewjobPaneWrapper, .job_seen_beacon').forEach(el => el.remove());
         rawText = clone.innerText || clone.textContent || '';
       }
-    } else {
+    } else if (scope) {
       rawText = scope.innerText || scope.textContent || '';
     }
     const text = rawText.toLowerCase();
@@ -1200,8 +1254,9 @@
   function matchBoundaryKeyword(text, key) {
     const k = String(key || '').toLowerCase().trim();
     if (!k) return false;
+    const left = k.startsWith('.') ? '(?:(?<![a-z0-9_])|(?<=\\basp)|(?<=\\bvb)|(?<=\\bado))' : '(?<![a-z0-9_])';
     const right = /[+#]$/.test(k) ? '(?![a-z_+#])' : '(?![a-z0-9_])';
-    return new RegExp(`(?<![a-z0-9_])${escapeRegexChar(k)}${right}`, 'i').test(text);
+    return new RegExp(`${left}${escapeRegexChar(k)}${right}`, 'i').test(text);
   }
 
   /**
@@ -1215,7 +1270,12 @@
     const rawKeywords = String(keywordsStr).toLowerCase().split(/[,/|]/).map(k => k.trim()).filter(Boolean);
 
     for (const rawKw of rawKeywords) {
-      const kw = rawKw.replace(/[^a-z0-9+#. ]/g, ' ').replace(/^[.\s]+|[.\s]+$/g, '').replace(/\s+/g, ' ').trim();
+      const kw = rawKw
+        .replace(/[^a-z0-9+#. ]/g, ' ')
+        .replace(/^\.+(?![a-z0-9])/g, '')
+        .replace(/\.+$/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
       if (!kw || kw.length < 2) continue;
 
       if (matchBoundaryKeyword(cleanQ, kw) || matchBoundaryKeyword(rawQ, rawKw)) {
@@ -1274,13 +1334,15 @@
       .replace(/\s+/g, ' ')
       .toLowerCase()
       .replace(/(^|\s)\.(?=\s|$)/g, '$1')
-      .replace(/^[.\s]+|[.\s]+$/g, '')
+      .replace(/^\.+(?![a-z0-9])/g, '')
+      .replace(/\.+$/g, '')
+      .replace(/\s+/g, ' ')
       .trim();
 
     if (q.length > 100) {
       const cut = q.slice(0, 100);
       const lastSpace = cut.lastIndexOf(' ');
-      q = (lastSpace > 40 ? cut.slice(0, lastSpace) : cut).replace(/^[.\s]+|[.\s]+$/g, '').trim();
+      q = (lastSpace > 40 ? cut.slice(0, lastSpace) : cut).replace(/^\.+(?![a-z0-9])/g, '').replace(/\.+$/g, '').trim();
     }
     return q;
   }
@@ -1461,10 +1523,9 @@
         if (changed) {
           p.screening = screening;
           chrome.storage.local.set({ userProfile: p }, () => {
-            activeProfile = {
-              ...p,
-              autoApplierSettings: p.autoApplierSettings || res?.autoApplierSettings || activeProfile?.autoApplierSettings
-            };
+            const topSettings = res?.autoApplierSettings || lastTopLevelSettings;
+            if (topSettings) lastTopLevelSettings = topSettings;
+            activeProfile = mergeProfileWithSettings(p, topSettings || activeProfile?.autoApplierSettings);
             resolve({ success: true, screening, added, updated, changed });
           });
         } else {
@@ -1512,18 +1573,18 @@
       btn.classList.add('saved');
       btn.disabled = true;
     };
-    if (scope.querySelectorAll) {
-      scope.querySelectorAll('.speedfill-save-btn:not(.saved)').forEach(markBtn);
-    }
     if (ownerId && scope.ownerDocument) {
       scope.ownerDocument.querySelectorAll(`.speedfill-save-btn[data-speedfill-owner="${ownerId}"]:not(.saved)`).forEach(markBtn);
+    } else if (scope.querySelectorAll) {
+      scope.querySelectorAll('.speedfill-save-btn:not(.saved)').forEach(btn => {
+        if (!btn.dataset?.speedfillOwner) markBtn(btn);
+      });
     }
   }
 
   function hasExistingSaveButtonForScope(container) {
     if (!container) return false;
     if (container.dataset?.speedfillSaveInjected === 'true') return true;
-    if (container.querySelector?.('.speedfill-save-btn')) return true;
     const ownerId = container.dataset?.speedfillOwnerId;
     if (ownerId && document.querySelector(`.speedfill-save-btn[data-speedfill-owner="${ownerId}"]`)) return true;
     return false;
@@ -1553,8 +1614,8 @@
       const answer = extractFieldAnswer(scope || target, target);
       if (!answer || answer.length > 250 || DROPDOWN_PLACEHOLDER_RE.test(answer)) return;
 
-      rulesByKw.set(keywords, { keywords, answer });
-      if (scope) learnedScopes.push(scope);
+      const ownerScope = inputEl?.dataset?.speedfillOwnerId ? inputEl : scope;
+      rulesByKw.set(keywords, { keywords, answer, scope: ownerScope });
     };
 
     // 1. User-edited radio & checkbox groups (skip outer wrappers that contain multiple distinct choice groups)
@@ -1564,7 +1625,6 @@
       const choices = Array.from(group.querySelectorAll?.('input[type="radio"], input[type="checkbox"]') || []);
       if (choices.length === 0) return;
 
-      // Skip outer wrappers containing more than one distinct radio/checkbox group name or mixed types
       const distinctGroupNames = new Set(choices.map(c => `${c.type}:${c.name || c.id || ''}`));
       const hasMultipleTypes = new Set(choices.map(c => c.type)).size > 1;
       const hasMultipleRadioNames = new Set(choices.filter(c => c.type === 'radio' && c.name).map(c => c.name)).size > 1;
@@ -1573,9 +1633,10 @@
 
       const groupEdited = group.dataset?.speedfillUserEdited === 'true' || choices.some(c => c.dataset?.speedfillUserEdited === 'true');
       if (!groupEdited) return;
+      const hasIdentifier = choices.some(c => c.name || c.id);
       const groupKey = choices.map(c => c.name || c.id || '').join('|');
-      if (groupKey && seenGroups.has(groupKey)) return;
-      if (groupKey) seenGroups.add(groupKey);
+      if (hasIdentifier && seenGroups.has(groupKey)) return;
+      if (hasIdentifier) seenGroups.add(groupKey);
       const checkedChoice = choices.find(c => c.checked);
       if (checkedChoice) {
         recordCandidate(group, checkedChoice);
@@ -1601,21 +1662,28 @@
       recordCandidate(wrapper, el);
     });
 
-    const rules = Array.from(rulesByKw.values());
+    const entries = Array.from(rulesByKw.values());
+    const rules = entries.map(({ keywords, answer }) => ({ keywords, answer }));
     if (rules.length === 0) return [];
 
-    // Do not overwrite manually curated rules; background updates existing source:'auto' rules only
+    // Do not overwrite manually curated rules; only mark Save buttons once persistence actually succeeds
     persistLearnedRules(rules, { skipIfExists: true }).then(resp => {
+      if (!resp?.success) return;
+      const savedSet = new Set([
+        ...(resp.added || []).map(r => String(r.keywords || '').toLowerCase().trim()),
+        ...(resp.updated || []).map(r => String(r.keywords || '').toLowerCase().trim())
+      ]);
       const addedCount = resp?.added?.length || 0;
       const updatedCount = resp?.updated?.length || 0;
       if (addedCount > 0 || updatedCount > 0) {
         console.log(`[Indeed Auto-Applier] Auto-learned ${addedCount} new / ${updatedCount} updated Q&A rule(s) on ${triggerReason}:`, resp.added, resp.updated);
       }
+      entries.forEach(({ keywords, scope }) => {
+        if (scope && savedSet.has(String(keywords || '').toLowerCase().trim())) {
+          markSaveButtonForScopeAsSaved(scope);
+        }
+      });
     }).catch(() => {});
-
-    learnedScopes.forEach(scope => {
-      markSaveButtonForScopeAsSaved(scope);
-    });
 
     return rules;
   }
@@ -1663,7 +1731,12 @@
       persistLearnedRules([{ keywords: questionText, answer: answerText }], {
         skipIfExists: false,
         useSingleAction: true
-      }).then(() => {
+      }).then((resp) => {
+        if (!resp?.success) {
+          btn.innerHTML = '❌ Retry Save';
+          setTimeout(() => { if (!btn.classList.contains('saved')) btn.innerHTML = '💾 Save to SpeedFill'; }, 1500);
+          return;
+        }
         btn.innerHTML = '✅ Saved!';
         btn.classList.add('saved');
         btn.disabled = true;
@@ -1672,6 +1745,9 @@
         setTimeout(() => {
           handleUserManualInput({ isTrusted: true, target: liveTarget });
         }, 300);
+      }).catch(() => {
+        btn.innerHTML = '❌ Retry Save';
+        setTimeout(() => { if (!btn.classList.contains('saved')) btn.innerHTML = '💾 Save to SpeedFill'; }, 1500);
       });
     });
 
@@ -1833,15 +1909,25 @@
         return;
       }
 
+      // Catch clicks on portaled calendar day cells when a calendar trigger was opened inside the form
+      const gridCell = target.closest?.('[role="gridcell"]');
+      if (gridCell && lastActiveCalendarEl && (!document.contains || document.contains(lastActiveCalendarEl))) {
+        markFieldAndWrapperUserEdited(lastActiveCalendarEl);
+        return;
+      }
+
       if (!isTargetInApplyContext(target)) return;
 
-      // Catch clicks on calendar / datepicker triggers or day cells inside a question wrapper so date selections auto-learn
-      const calendarEl = target.closest?.('[aria-label*="calendar" i], [aria-label*="date" i], [class*="calendar" i], [class*="datepicker" i], [data-testid*="calendar" i], [role="gridcell"]');
+      // Catch clicks on calendar / datepicker triggers inside a question wrapper (avoid matching "Update"/"Candidate")
+      const calendarEl = target.closest?.('[aria-label*="calendar" i], [class*="calendar" i], [class*="datepicker" i], [data-testid*="calendar" i], [role="gridcell"]');
       if (calendarEl) {
         const calWrapper = findQuestionWrapper(calendarEl);
         if (calWrapper) {
           const dateInput = calWrapper.querySelector?.('input[type="date"], input[type="text"], input:not([type])');
-          if (dateInput) markFieldAndWrapperUserEdited(dateInput);
+          if (dateInput) {
+            lastActiveCalendarEl = dateInput;
+            markFieldAndWrapperUserEdited(dateInput);
+          }
         }
       }
 
@@ -1866,7 +1952,7 @@
   /**
    * Autonomous fill & advance on current application step
    */
-  function fillCurrentForm() {
+  function fillCurrentForm(profileOverride = null) {
     if (isAuthOrLoginPage()) {
       if (!hasNotifiedAuth && isApplyWizardUrl()) {
         hasNotifiedAuth = true;
@@ -1881,7 +1967,7 @@
       return 0;
     }
 
-    const prof = activeProfile;
+    const prof = profileOverride || activeProfile;
     if (!container || !prof || !isApplyPageContext(container)) return 0;
 
     extractJobDetailsEarly(container);
@@ -1932,10 +2018,11 @@
       if (match && match.value) {
         let fillVal = match.value;
 
-        // 🛡️ GUARD 4: Date Field Protection
-        // If this is a date field, convert text answers like "Immediate to 15 Days" into a valid date!
+        // 🛡️ GUARD 4: Date Field Protection (skip filling if value isn't a valid date or notice duration)
         if (isDateField(input)) {
-          fillVal = getValidDateForInput(input, fillVal);
+          const dateVal = getValidDateForInput(input, fillVal);
+          if (!dateVal) return;
+          fillVal = dateVal;
         }
 
         const success = window.SpeedFillMatcher.setNativeInputValue(input, fillVal);
@@ -2043,11 +2130,12 @@
       return { handled: true, action: 'submitted' };
     }
 
-    const filled = fillCurrentForm();
+    const filled = fillCurrentForm(prof);
     const delay = Math.max(800, (settings?.stepDelayMs || 1200));
     await new Promise(r => setTimeout(r, delay));
 
-    if (isApplicationSubmitted(container)) {
+    const postDelayContainer = window.SpeedFillMatcher?.getAppContainer() || document.body;
+    if (isApplicationSubmitted(postDelayContainer)) {
       await reportApplicationSubmitted();
       closeModal();
       return { handled: true, action: 'submitted', filled };
@@ -2056,11 +2144,12 @@
     const effSettings = settings || prof?.autoApplierSettings || activeProfile?.autoApplierSettings || {};
     const autoSubmit = effSettings.autoSubmit !== false;
     const pauseOnUnmatched = effSettings.pauseOnUnmatchedFields !== false;
-    if (autoSubmit && (!pauseOnUnmatched || checkUnmatchedUnfilledFields(container) === 0) && !checkCaptcha()) {
-      const submitClicked = clickSubmitButton(container);
+    if (autoSubmit && (!pauseOnUnmatched || checkUnmatchedUnfilledFields(postDelayContainer) === 0) && !checkCaptcha()) {
+      const submitClicked = clickSubmitButton(postDelayContainer);
       if (submitClicked) {
         await new Promise(r => setTimeout(r, 1500));
-        if (isApplicationSubmitted(container)) {
+        const postSubmitContainer = window.SpeedFillMatcher?.getAppContainer() || document.body;
+        if (isApplicationSubmitted(postSubmitContainer)) {
           await reportApplicationSubmitted();
           return { handled: true, action: 'submitted', filled };
         }
@@ -2068,7 +2157,7 @@
       }
     }
 
-    const advanced = clickContinueButton(container);
+    const advanced = clickContinueButton(postDelayContainer);
     if (advanced) {
       return { handled: true, action: 'advanced', filled };
     }
@@ -2104,6 +2193,8 @@
   chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     if (request.action === 'IA_FILL_AND_ADVANCE') {
       if (shouldTopFrameSkipMessage()) return false;
+      // Let sibling/real smartapply iframes answer if this child frame (e.g. about:blank) has no apply container
+      if (window !== window.top && !window.SpeedFillMatcher?.getAppContainer()) return false;
       handleStepFillAndAdvance(request.profile, request.settings)
         .then(res => sendResponse(res))
         .catch(err => sendResponse({ handled: false, error: err.message }));
@@ -2262,6 +2353,9 @@
     extractQuestionKeywords,
     extractFieldAnswer,
     matchesScreeningRule,
+    matchBoundaryKeyword,
+    normalizeQuestionKeywords,
+    isDateField,
     autoLearnStepAnswers,
     injectSaveButton,
     getValidDateForInput,

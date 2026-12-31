@@ -319,6 +319,23 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return true;
   }
 
+  if (request.action === 'SAVE_PROFILE' && request.profile) {
+    enqueueStorageOp(async () => {
+      const data = await chrome.storage.local.get(['userProfile']);
+      const existing = data.userProfile || {};
+      const incoming = request.profile;
+      const merged = Object.assign({}, existing, incoming, {
+        // Always preserve fresh screening Q&A rules written concurrently by auto-learning
+        screening: Array.isArray(existing.screening) ? existing.screening : (Array.isArray(incoming.screening) ? incoming.screening : [])
+      });
+      await chrome.storage.local.set({ userProfile: merged });
+      return { success: true, userProfile: merged };
+    })
+      .then(res => sendResponse(res))
+      .catch(err => sendResponse({ success: false, error: err.message }));
+    return true;
+  }
+
   if (request.action === 'UPSERT_QA_RULE' && request.rule) {
     enqueueStorageOp(async () => {
       const data = await chrome.storage.local.get(['userProfile']);
@@ -592,7 +609,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         return { isAllowed: true, tabId: senderTabId };
       }
 
-      if (sender.tab?.active) {
+      if (sender.tab?.active && extCheck?.status !== 'pending') {
         console.log(`[Background] Adopting active Indeed tab #${senderTabId} as crawler tab (was #${session.tabId})`);
         session.tabId = senderTabId;
         await chrome.storage.local.set({ autoApplySession: session });
@@ -723,26 +740,26 @@ async function handleStartAutoApply(customSettings) {
   };
 
   const today = getLocalDateKey();
-  const history = data.analyticsHistory || {};
-  if (!history[today]) {
-    history[today] = {
-      date: today,
-      scanned: 0,
-      applied: 0,
-      saved: 0,
-      skipped: 0,
-      sessions: 0,
-      skipReasons: createEmptySkipReasons(),
-      lastUpdated: Date.now()
-    };
-  }
-  history[today].sessions = (history[today].sessions || 0) + 1;
-  history[today].lastUpdated = Date.now();
-
   let orphanedExtTabId = null;
   let orphanedExtSourceTabId = null;
   await enqueueStorageOp(async () => {
-    const prev = await chrome.storage.local.get(['pendingExternalCheck']);
+    const prev = await chrome.storage.local.get(['pendingExternalCheck', 'analyticsHistory']);
+    const history = prev.analyticsHistory || {};
+    if (!history[today]) {
+      history[today] = {
+        date: today,
+        scanned: 0,
+        applied: 0,
+        saved: 0,
+        skipped: 0,
+        sessions: 0,
+        skipReasons: createEmptySkipReasons(),
+        lastUpdated: Date.now()
+      };
+    }
+    history[today].sessions = (history[today].sessions || 0) + 1;
+    history[today].lastUpdated = Date.now();
+
     const prevTabId = prev.pendingExternalCheck?.tabId || null;
     const prevSourceTabId = prev.pendingExternalCheck?.sourceTabId || null;
     if (prevTabId && prevTabId !== targetTab.id && prevTabId !== prevSourceTabId) {
@@ -835,7 +852,11 @@ function handleSaveJob(job, countScanned = false, applyId = null) {
     const pending = data.pendingApply;
 
     let shouldCountScanned = countScanned;
-    if (pending && ((applyId && pending.id === applyId) || (job.jk && pending.job?.jk === job.jk))) {
+    if (pending && ((applyId && pending.id === applyId) || (isRealJobKey(job.jk) && pending.job?.jk === job.jk))) {
+      // Never downgrade an already-applied job into Saved/Incomplete (prevents accounting drift on status timeout)
+      if (pending.status === 'applied') {
+        return { success: true, alreadyApplied: true };
+      }
       if (pending.scannedRecorded) {
         shouldCountScanned = false;
       } else if (countScanned) {
@@ -1157,95 +1178,122 @@ function handleJobApplied(job, sender) {
 
 // Query results finished - advance multi-role queue or complete session
 async function handleQueryResultsFinished(summary, fromQueryIndex) {
-  const data = await chrome.storage.local.get(['autoApplySession']);
-  const session = data.autoApplySession;
-  if (!session || !session.isRunning) return { completed: true };
+  let navPlan = null;
+  let shouldComplete = false;
+  let completeStats = null;
 
-  // Prevent duplicate triggers if message was sent for an already-advanced index
-  if (fromQueryIndex !== undefined && fromQueryIndex !== session.currentQueryIndex) {
-    console.warn(`[Background] Ignored stale QUERY_RESULTS_FINISHED from index ${fromQueryIndex} (session index is ${session.currentQueryIndex})`);
-    return { ignored: true };
-  }
+  const earlyResult = await enqueueStorageOp(async () => {
+    const data = await chrome.storage.local.get(['autoApplySession']);
+    const session = data.autoApplySession;
+    if (!session || !session.isRunning) return { completed: true };
 
-  const queue = session.queryQueue || [];
-  const nextIndex = (session.currentQueryIndex || 0) + 1;
+    // Prevent duplicate triggers if message was sent for an already-advanced index
+    if (fromQueryIndex !== undefined && fromQueryIndex !== session.currentQueryIndex) {
+      console.warn(`[Background] Ignored stale QUERY_RESULTS_FINISHED from index ${fromQueryIndex} (session index is ${session.currentQueryIndex})`);
+      return { ignored: true };
+    }
 
-  if (nextIndex < queue.length) {
-    session.currentQueryIndex = nextIndex;
-    session.roleStartProcessed = (session.stats?.applied || 0) + (session.stats?.saved || 0);
-    session.roleStartScanned = session.stats?.scanned || 0;
-    const nextQuery = queue[nextIndex];
-    const query = encodeURIComponent(nextQuery);
-    const loc = encodeURIComponent(session.settings?.targetLocation || 'India');
-    const dateFilterMap = { '24h': '1', '3d': '3', '7d': '7', '14d': '14', '30d': '30' };
-    const fromageVal = session.settings?.dateFilter === 'all' ? '' : (dateFilterMap[session.settings?.dateFilter] || '1');
-    const searchUrl = `https://in.indeed.com/jobs?q=${query}&l=${loc}${fromageVal ? `&fromage=${fromageVal}` : ''}&sort=date`;
+    const queue = session.queryQueue || [];
+    const nextIndex = (session.currentQueryIndex || 0) + 1;
 
-    await appendSessionLog(`🔄 Multi-Role Queue: Advancing to next role [${nextIndex + 1}/${queue.length}]: "${nextQuery}"...`, 'info');
-    await chrome.storage.local.set({ autoApplySession: session });
+    if (nextIndex < queue.length) {
+      session.currentQueryIndex = nextIndex;
+      session.roleStartProcessed = (session.stats?.applied || 0) + (session.stats?.saved || 0);
+      session.roleStartScanned = session.stats?.scanned || 0;
+      const nextQuery = queue[nextIndex];
+      const query = encodeURIComponent(nextQuery);
+      const loc = encodeURIComponent(session.settings?.targetLocation || 'India');
+      const dateFilterMap = { '24h': '1', '3d': '3', '7d': '7', '14d': '14', '30d': '30' };
+      const fromageVal = session.settings?.dateFilter === 'all' ? '' : (dateFilterMap[session.settings?.dateFilter] || '1');
+      const searchUrl = `https://in.indeed.com/jobs?q=${query}&l=${loc}${fromageVal ? `&fromage=${fromageVal}` : ''}&sort=date`;
+      await chrome.storage.local.set({ autoApplySession: session });
+      navPlan = { nextIndex, total: queue.length, nextQuery, searchUrl, tabId: session.tabId };
+      return { advanced: true, query: nextQuery };
+    }
 
+    shouldComplete = true;
+    completeStats = session.stats || summary || {};
+    return { completed: true };
+  });
+
+  if (navPlan) {
+    await appendSessionLog(`🔄 Multi-Role Queue: Advancing to next role [${navPlan.nextIndex + 1}/${navPlan.total}]: "${navPlan.nextQuery}"...`, 'info');
     let navigated = false;
-    if (session.tabId) {
+    if (navPlan.tabId) {
       try {
-        await chrome.tabs.update(session.tabId, { url: searchUrl, active: true });
+        await chrome.tabs.update(navPlan.tabId, { url: navPlan.searchUrl, active: true });
         navigated = true;
       } catch (err) {
         console.warn('[Background] Failed to update session tab:', err);
       }
     }
-
     if (!navigated) {
       try {
-        const newTab = await chrome.tabs.create({ url: searchUrl, active: true });
-        session.tabId = newTab.id;
-        await chrome.storage.local.set({ autoApplySession: session });
-        navigated = true;
+        const newTab = await chrome.tabs.create({ url: navPlan.searchUrl, active: true });
+        await enqueueStorageOp(async () => {
+          const cur = await chrome.storage.local.get(['autoApplySession']);
+          if (cur.autoApplySession) {
+            cur.autoApplySession.tabId = newTab.id;
+            await chrome.storage.local.set({ autoApplySession: cur.autoApplySession });
+          }
+        });
       } catch (err) {
         console.error('[Background] Failed to create new tab for next role:', err);
       }
     }
-
-    return { advanced: true, query: nextQuery };
+  } else if (shouldComplete) {
+    await handleSessionCompleted(completeStats);
   }
 
-  // All queries in queue finished!
-  await handleSessionCompleted(summary || session.stats);
-  return { completed: true };
+  return earlyResult;
 }
 
 // Session complete handler (internal, called inside enqueueStorageOp or via handleSessionCompleted)
 async function handleSessionCompletedInternal(summary = {}) {
   const data = await chrome.storage.local.get(['autoApplySession', 'sessionHistory', 'pendingExternalCheck']);
   const session = data.autoApplySession || {};
-  session.isRunning = false;
 
   const rawExtTabId = data.pendingExternalCheck?.tabId || null;
   const extSourceTabId = data.pendingExternalCheck?.sourceTabId || null;
   const extTabToClose = (rawExtTabId && rawExtTabId !== extSourceTabId && rawExtTabId !== session.tabId) ? rawExtTabId : null;
 
+  // Idempotent: if already stopped/completed, don't push a duplicate sessionHistory entry or notification
+  if (!session.isRunning) {
+    if (data.pendingApply || data.pendingExternalCheck) {
+      await chrome.storage.local.set({ pendingApply: null, pendingExternalCheck: null });
+    }
+    return { extTabToClose, extSourceTabId, alreadyStopped: true };
+  }
+
+  session.isRunning = false;
+
+  // Trust authoritative session.stats instead of element-wise Math.max with potentially stale summaries
   const finalStats = {
-    scanned: Math.max(session.stats?.scanned || 0, summary.scanned || 0),
-    applied: Math.max(session.stats?.applied || 0, summary.applied || 0),
-    saved: Math.max(session.stats?.saved || 0, summary.saved || 0),
-    skipped: Math.max(session.stats?.skipped || 0, summary.skipped || 0)
+    scanned: session.stats?.scanned ?? summary.scanned ?? 0,
+    applied: session.stats?.applied ?? summary.applied ?? 0,
+    saved: session.stats?.saved ?? summary.saved ?? 0,
+    skipped: session.stats?.skipped ?? summary.skipped ?? 0
   };
   session.stats = finalStats;
 
   if (session.startTime) {
     const sessionHistory = data.sessionHistory || [];
-    sessionHistory.unshift({
-      id: session.sessionId || ('sess_' + session.startTime),
-      date: getLocalDateKey(new Date(session.startTime)),
-      startTime: session.startTime,
-      endTime: Date.now(),
-      query: session.targetQuery || session.settings?.targetJobQuery || 'Job Search',
-      location: session.settings?.targetLocation || '',
-      maxJobs: session.settings?.maxJobsPerSession || 25,
-      stats: { ...finalStats },
-      skipReasons: { ...(session.skipReasons || {}) },
-      status: 'completed'
-    });
-    if (sessionHistory.length > 100) sessionHistory.pop();
+    const sessId = session.sessionId || ('sess_' + session.startTime);
+    if (!sessionHistory.some(s => s.id === sessId)) {
+      sessionHistory.unshift({
+        id: sessId,
+        date: getLocalDateKey(new Date(session.startTime)),
+        startTime: session.startTime,
+        endTime: Date.now(),
+        query: session.targetQuery || session.settings?.targetJobQuery || 'Job Search',
+        location: session.settings?.targetLocation || '',
+        maxJobs: session.settings?.maxJobsPerSession || 25,
+        stats: { ...finalStats },
+        skipReasons: { ...(session.skipReasons || {}) },
+        status: 'completed'
+      });
+      if (sessionHistory.length > 100) sessionHistory.pop();
+    }
     await chrome.storage.local.set({ autoApplySession: session, sessionHistory, pendingApply: null, pendingExternalCheck: null });
   } else {
     await chrome.storage.local.set({ autoApplySession: session, pendingApply: null, pendingExternalCheck: null });
@@ -2329,6 +2377,7 @@ if (typeof module !== 'undefined' && module.exports) {
     handleSessionCompleted,
     handleStopAutoApply,
     handleStartAutoApply,
+    handleSaveJob,
     runExternalJobVerification
   };
 }

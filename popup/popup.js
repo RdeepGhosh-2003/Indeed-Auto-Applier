@@ -763,9 +763,11 @@ document.addEventListener('DOMContentLoaded', async () => {
 
       const processed = applied + saved;
       const userMaxJobs = Math.max(1, parseInt(ruleMaxJobs?.value, 10) || 25);
+      const isRunningToday = Boolean(autoApplySession.isRunning && autoApplySession.startTime && getLocalDateKey(new Date(autoApplySession.startTime)) === todayKey);
+      const runningTarget = isRunningToday ? (parseInt(autoApplySession.settings?.maxJobsPerSession, 10) || userMaxJobs) : 0;
       const targetJobs = todaySessions.length > 0
-        ? todaySessions.reduce((acc, s) => acc + (parseInt(s.maxJobs, 10) || userMaxJobs), 0)
-        : userMaxJobs * Math.max(1, sessCount);
+        ? todaySessions.reduce((acc, s) => acc + (parseInt(s.maxJobs, 10) || userMaxJobs), 0) + runningTarget
+        : Math.max(runningTarget, userMaxJobs * Math.max(1, sessCount));
       logsProgressTitle.textContent = 'Session Progress';
       logsProgressText.textContent = `${processed} / ${targetJobs} Jobs`;
       const pct = Math.min(100, Math.round((processed / targetJobs) * 100));
@@ -792,7 +794,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             </div>
           `;
         }).join('');
-      } else if (scanned > 0 || applied > 0 || saved > 0) {
+      } else if (scanned > 0 || applied > 0 || saved > 0 || skipped > 0) {
         logsBreakdownContainer.innerHTML = `
           <div class="logs-session-item">
             <div class="logs-session-title">
@@ -861,8 +863,11 @@ document.addEventListener('DOMContentLoaded', async () => {
       const userMaxJobs = Math.max(1, parseInt(ruleMaxJobs?.value, 10) || 25);
       const weeklyDateSet = new Set(days.map(d => d.dateKey));
       const weeklySessRecords = sessions.filter(s => weeklyDateSet.has(s.date));
+      const runningWeekly = (autoApplySession.isRunning && autoApplySession.startTime && weeklyDateSet.has(getLocalDateKey(new Date(autoApplySession.startTime))))
+        ? (parseInt(autoApplySession.settings?.maxJobsPerSession, 10) || userMaxJobs)
+        : 0;
       const targetJobs = weeklySessRecords.length > 0
-        ? weeklySessRecords.reduce((acc, s) => acc + (parseInt(s.maxJobs, 10) || userMaxJobs), 0)
+        ? weeklySessRecords.reduce((acc, s) => acc + (parseInt(s.maxJobs, 10) || userMaxJobs), 0) + runningWeekly
         : Math.max(userMaxJobs, sessSum * userMaxJobs);
       logsProgressTitle.textContent = 'Weekly Progress';
       logsProgressText.textContent = `${processed} / ${targetJobs} Jobs`;
@@ -949,8 +954,11 @@ document.addEventListener('DOMContentLoaded', async () => {
       const processed = appliedSum + savedSum;
       const userMaxJobs = Math.max(1, parseInt(ruleMaxJobs?.value, 10) || 25);
       const monthlySessRecords = sessions.filter(s => s.date && s.date.startsWith(monthPrefix));
+      const runningMonthly = (autoApplySession.isRunning && autoApplySession.startTime && getLocalDateKey(new Date(autoApplySession.startTime)).startsWith(monthPrefix))
+        ? (parseInt(autoApplySession.settings?.maxJobsPerSession, 10) || userMaxJobs)
+        : 0;
       const targetJobs = monthlySessRecords.length > 0
-        ? monthlySessRecords.reduce((acc, s) => acc + (parseInt(s.maxJobs, 10) || userMaxJobs), 0)
+        ? monthlySessRecords.reduce((acc, s) => acc + (parseInt(s.maxJobs, 10) || userMaxJobs), 0) + runningMonthly
         : Math.max(userMaxJobs, sessSum * userMaxJobs);
       logsProgressTitle.textContent = 'Monthly Progress';
       logsProgressText.textContent = `${processed} / ${targetJobs} Jobs`;
@@ -1054,8 +1062,11 @@ document.addEventListener('DOMContentLoaded', async () => {
       const processed = appliedSum + savedSum;
       const userMaxJobs = Math.max(1, parseInt(ruleMaxJobs?.value, 10) || 25);
       const yearlySessRecords = sessions.filter(s => s.date && s.date.startsWith(yearPrefix));
+      const runningYearly = (autoApplySession.isRunning && autoApplySession.startTime && getLocalDateKey(new Date(autoApplySession.startTime)).startsWith(yearPrefix))
+        ? (parseInt(autoApplySession.settings?.maxJobsPerSession, 10) || userMaxJobs)
+        : 0;
       const targetJobs = yearlySessRecords.length > 0
-        ? yearlySessRecords.reduce((acc, s) => acc + (parseInt(s.maxJobs, 10) || userMaxJobs), 0)
+        ? yearlySessRecords.reduce((acc, s) => acc + (parseInt(s.maxJobs, 10) || userMaxJobs), 0) + runningYearly
         : Math.max(userMaxJobs, sessSum * userMaxJobs);
       logsProgressTitle.textContent = 'Yearly Progress';
       logsProgressText.textContent = `${processed} / ${targetJobs} Jobs`;
@@ -1263,7 +1274,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       const nameParts = fullName.split(/\s+/);
       prof.personal.firstName = nameParts[0] || '';
       prof.personal.lastName = nameParts.length > 1 ? nameParts.slice(1).join(' ') : '';
-    } else if (prof.personal.firstName === 'Your' && prof.personal.lastName === 'Name') {
+    } else {
       prof.personal.firstName = '';
       prof.personal.lastName = '';
     }
@@ -1301,7 +1312,15 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (profUniversity) prof.education.university = profUniversity.value.trim();
     if (profGradYear) prof.education.graduationYear = profGradYear.value.trim();
 
-    await chrome.storage.local.set({ userProfile: prof });
+    // Serialize through background storageQueue so auto-learned screening rules are never overwritten
+    const resp = await sendMessageBg({ action: 'SAVE_PROFILE', profile: prof });
+    if (!resp?.success) {
+      const fresh = await chrome.storage.local.get(['userProfile']);
+      if (Array.isArray(fresh?.userProfile?.screening)) {
+        prof.screening = fresh.userProfile.screening;
+      }
+      await chrome.storage.local.set({ userProfile: prof });
+    }
     btnSaveProfile.textContent = '✅ Profile Saved!';
     setTimeout(() => { btnSaveProfile.textContent = 'Save Profile Details'; }, 1500);
   });
@@ -1343,6 +1362,9 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
       if (changes.analyticsHistory || changes.sessionHistory) {
         renderAnalytics(currentLogsPeriod);
+      }
+      if (changes.sessionLogs && Array.isArray(changes.sessionLogs.newValue) && changes.sessionLogs.newValue.length === 0) {
+        consoleLogs.innerHTML = '';
       }
     }
   });
