@@ -429,12 +429,11 @@
         });
       }
 
-      // 3. Screening QA Bank keywords (word-boundary safe, non-empty radio label guard)
+      // 3. Screening QA Bank keywords (boundary-safe + multi-word token overlap, non-empty radio label guard)
       if (!targetRadio && prof.screening && Array.isArray(prof.screening)) {
         for (const item of prof.screening) {
           if (!item.keywords || !item.answer) continue;
-          const kws = item.keywords.toLowerCase().split(/[,/|]/).map(k => k.trim()).filter(k => k.length >= 2);
-          if (kws.some(kw => questionText.includes(kw))) {
+          if (matchesScreeningRule(questionText, item.keywords)) {
             const ansLower = item.answer.toLowerCase().trim();
             targetRadio = radios.find(r => {
               const txt = getRadioLabelText(r, group).trim();
@@ -527,8 +526,7 @@
         if (prof.screening && Array.isArray(prof.screening)) {
           for (const item of prof.screening) {
             if (!item.keywords || !item.answer) continue;
-            const kws = item.keywords.toLowerCase().split(/[,/|]/).map(k => k.trim()).filter(k => k.length >= 2);
-            if (kws.some(kw => questionText.includes(kw) || kw.includes('shift'))) {
+            if (matchesScreeningRule(questionText, item.keywords) || item.keywords.toLowerCase().includes('shift')) {
               const ansLower = item.answer.toLowerCase().trim();
               const checkAllFlexible = /\b(?:any|all|flexible)\b/.test(ansLower) || (checkboxes.length === 1 && /\byes\b/.test(ansLower));
               checkboxes.forEach(cb => {
@@ -603,13 +601,12 @@
         return;
       }
 
-      // 3. Screening QA Bank keywords (never blindly check all checkboxes on generic "yes")
+      // 3. Screening QA Bank keywords (boundary-safe + multi-word token overlap; never blindly check all checkboxes on generic "yes")
       if (prof.screening && Array.isArray(prof.screening)) {
         let matched = false;
         for (const item of prof.screening) {
           if (!item.keywords || !item.answer) continue;
-          const kws = item.keywords.toLowerCase().split(/[,/|]/).map(k => k.trim()).filter(k => k.length >= 2);
-          if (kws.some(kw => questionText.includes(kw))) {
+          if (matchesScreeningRule(questionText, item.keywords)) {
             const ansLower = item.answer.toLowerCase().trim();
             const singleYes = checkboxes.length === 1 && /\byes\b/.test(ansLower);
             checkboxes.forEach(cb => {
@@ -892,6 +889,7 @@
     });
 
     if (continueBtn) {
+      autoLearnStepAnswers(appContainer, 'continue');
       console.log('[Indeed Auto-Applier] Clicking Continue/Next button:', continueBtn.textContent?.trim());
       triggerClick(continueBtn);
       return true;
@@ -929,6 +927,7 @@
 
     if (submitBtn) {
       lastSubmitClickAt = Date.now();
+      autoLearnStepAnswers(appContainer, 'submit');
       extractJobDetailsEarly(containerArg);
       console.log('[Indeed Auto-Applier] Auto-submitting application...');
       sendRuntimeMessageSafe({ action: 'APPLICATION_PROGRESS', status: 'submitting' });
@@ -980,6 +979,7 @@
     }
 
     extractJobDetailsEarly();
+    autoLearnStepAnswers(window.SpeedFillMatcher?.getAppContainer() || document.body, 'submitted');
 
     let jk = '';
     try {
@@ -1171,13 +1171,423 @@
     return false;
   }
 
+  const LEARN_STOP_WORDS = new Set([
+    'what', 'your', 'with', 'have', 'from', 'this', 'that', 'rate', 'how', 'are', 'you', 'the', 'for', 'and',
+    'many', 'does', 'will', 'would', 'could', 'can', 'please', 'select', 'choose', 'enter', 'provide'
+  ]);
+  const SENSITIVE_LEARN_RE = /\b(?:password|passcode|otp|one[\s-]?time|verification\s+code|security\s+code|captcha|aadhaar|aadhar|pan\s+(?:card|number|no)|ssn|social\s+security|bank\s+account|account\s+number|credit\s+card|debit\s+card|cvv|cvc|signature|cover\s+letter)\b/i;
+  const STANDARD_PROFILE_LEARN_RE = /^(?:(?:your\s+)?(?:first|last|full|given|family)\s+name|(?:your\s+)?email(?:\s+address)?|(?:your\s+)?(?:phone|mobile|contact)(?:\s+number)?|(?:your\s+)?(?:linkedin|github|portfolio)(?:\s+(?:profile|url))?|(?:your\s+)?(?:current\s+)?(?:city|location)|(?:your\s+)?(?:university|college|school|institution)|(?:your\s+)?graduation\s+year|(?:your\s+)?(?:current\s+)?(?:company|employer)(?:\s+name)?|resume|cv)$/i;
+  const DROPDOWN_PLACEHOLDER_RE = /^(?:select|choose|pick|please\s+select|select\s+an?\s+option|choose\s+an?\s+option|--+|-?\s*none\s*-?)$/i;
+  let globalInteractiveListenersAttached = false;
+  let lastActiveDropdownEl = null;
+
+  function escapeRegexChar(s) {
+    return String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  function matchBoundaryKeyword(text, key) {
+    const k = String(key || '').toLowerCase().trim();
+    if (!k) return false;
+    const right = /[+#]$/.test(k) ? '(?![a-z_+#])' : '(?![a-z0-9_])';
+    return new RegExp(`(?<![a-z0-9_])${escapeRegexChar(k)}${right}`, 'i').test(text);
+  }
+
+  /**
+   * Match a question string against comma/slash/pipe-separated screening keywords
+   * using boundary-safe phrase match plus multi-word token overlap (preserving C++, C#, .NET, Node.js).
+   */
+  function matchesScreeningRule(questionText, keywordsStr) {
+    if (!questionText || !keywordsStr) return false;
+    const rawQ = String(questionText).toLowerCase();
+    const cleanQ = rawQ.replace(/[^a-z0-9+#. ]/g, ' ').replace(/\s+/g, ' ').trim();
+    const rawKeywords = String(keywordsStr).toLowerCase().split(/[,/|]/).map(k => k.trim()).filter(Boolean);
+
+    for (const rawKw of rawKeywords) {
+      const kw = rawKw.replace(/[^a-z0-9+#. ]/g, ' ').replace(/^[.\s]+|[.\s]+$/g, '').replace(/\s+/g, ' ').trim();
+      if (!kw || kw.length < 2) continue;
+
+      if (matchBoundaryKeyword(cleanQ, kw) || matchBoundaryKeyword(rawQ, rawKw)) {
+        return true;
+      }
+
+      const kwTokens = kw.split(' ').filter(t => t.length > 2 && !LEARN_STOP_WORDS.has(t));
+      if (kwTokens.length >= 2 && kwTokens.every(tok => matchBoundaryKeyword(cleanQ, tok))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isCustomDropdownEl(el) {
+    if (!el || el.nodeType !== 1) return false;
+    return el.matches?.('button[aria-haspopup="listbox"], [role="combobox"], [role="button"][aria-haspopup="listbox"]') || false;
+  }
+
+  function findQuestionWrapper(el) {
+    if (!el || !el.closest) return null;
+    return el.closest('.ia-Questions-item, [class*="FormGroup"], fieldset, [role="radiogroup"], [role="group"], div[class*="Question"]');
+  }
+
+  function cleanCloneText(el) {
+    if (!el) return '';
+    const clone = el.cloneNode(true);
+    clone.querySelectorAll?.('.speedfill-save-btn, [class*="error" i], [role="alert" i], select, option, textarea, input, button').forEach(n => n.remove());
+    return (clone.textContent || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function normalizeQuestionKeywords(rawText) {
+    if (!rawText) return '';
+    let q = String(rawText)
+      .replace(/choose an option to continue\.?/gi, ' ')
+      .replace(/answer this question to continue\.?/gi, ' ')
+      .replace(/please answer this question\.?/gi, ' ')
+      .replace(/this (?:field|question) is required\.?/gi, ' ')
+      .replace(/\(\s*(?:required|optional)\s*\)/gi, ' ')
+      .replace(/\b(?:required|optional)\b\s*$/gi, ' ')
+      .replace(/how would you rate your/gi, ' ')
+      .replace(/what is your/gi, ' ')
+      .replace(/what is/gi, ' ')
+      .replace(/please select/gi, ' ')
+      .replace(/please choose/gi, ' ')
+      .replace(/please enter/gi, ' ')
+      .replace(/please provide/gi, ' ')
+      .replace(/please specify/gi, ' ')
+      .replace(/do you have any/gi, ' ')
+      .replace(/do you have/gi, ' ')
+      .replace(/are you comfortable with/gi, ' ')
+      .replace(/are you willing to/gi, ' ')
+      .replace(/tell us about your/gi, ' ')
+      // Preserve +, #, . for tech keywords like C++, C#, .NET, ASP.NET, Node.js
+      .replace(/[^a-zA-Z0-9+#. ]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .toLowerCase()
+      .replace(/(^|\s)\.(?=\s|$)/g, '$1')
+      .replace(/^[.\s]+|[.\s]+$/g, '')
+      .trim();
+
+    if (q.length > 100) {
+      const cut = q.slice(0, 100);
+      const lastSpace = cut.lastIndexOf(' ');
+      q = (lastSpace > 40 ? cut.slice(0, lastSpace) : cut).replace(/^[.\s]+|[.\s]+$/g, '').trim();
+    }
+    return q;
+  }
+
+  function isGroupOptionLabel(labelEl) {
+    if (!labelEl) return false;
+    if (labelEl.querySelector?.('input[type="radio"], input[type="checkbox"]')) return true;
+    const forId = labelEl.getAttribute?.('for');
+    if (forId) {
+      const target = document.getElementById(forId);
+      if (target && (target.type === 'radio' || target.type === 'checkbox')) return true;
+    }
+    return false;
+  }
+
+  function extractQuestionHeaderEl(container, targetInput) {
+    const isGroupChoice = targetInput && (targetInput.type === 'radio' || targetInput.type === 'checkbox');
+    if (isGroupChoice && container && container.querySelectorAll) {
+      const headerCandidates = container.querySelectorAll(
+        'legend, [class*="question" i]:not([class*="error" i]), h1, h2, h3, h4, [class*="title" i], [class*="header" i], label:not([class*="error" i]), [class*="label" i]:not([class*="error" i])'
+      );
+      for (const cand of headerCandidates) {
+        if (window.SpeedFillMatcher?.isErrorOrAlertElement?.(cand)) continue;
+        if (isGroupOptionLabel(cand)) continue;
+        const txt = cleanCloneText(cand);
+        if (txt) return cand;
+      }
+      return null;
+    }
+
+    const appContainer = window.SpeedFillMatcher?.getAppContainer() || document;
+    if (targetInput && targetInput.id) {
+      try {
+        const forLbl = appContainer.querySelector(`label[for="${CSS.escape(targetInput.id)}"]`);
+        if (forLbl && !window.SpeedFillMatcher?.isErrorOrAlertElement?.(forLbl)) return forLbl;
+      } catch (_) {}
+    }
+
+    if (targetInput && targetInput.getAttribute?.('aria-labelledby')) {
+      const ids = targetInput.getAttribute('aria-labelledby').split(/\s+/).filter(Boolean);
+      for (const id of ids) {
+        const el = document.getElementById(id);
+        if (el && !window.SpeedFillMatcher?.isErrorOrAlertElement?.(el) && !isGroupOptionLabel(el)) return el;
+      }
+    }
+
+    if (container && container.querySelectorAll) {
+      const candidates = container.querySelectorAll('legend, label:not([class*="error" i]), [class*="label" i]:not([class*="error" i]), [class*="title" i], [class*="header" i], [class*="question" i]:not([class*="error" i]), h1, h2, h3, h4');
+      for (const cand of candidates) {
+        if (window.SpeedFillMatcher?.isErrorOrAlertElement?.(cand)) continue;
+        if (cand.contains?.(targetInput) && targetInput && targetInput.tagName !== 'DIV') continue;
+        if (isGroupOptionLabel(cand)) continue;
+        const txt = cleanCloneText(cand);
+        if (txt) return cand;
+      }
+    }
+
+    if (targetInput?.closest?.('label')) return targetInput.closest('label');
+    if (container?.previousElementSibling && !window.SpeedFillMatcher?.isErrorOrAlertElement?.(container.previousElementSibling)) {
+      return container.previousElementSibling;
+    }
+    return null;
+  }
+
+  function extractQuestionKeywords(container, inputEl = null) {
+    const targetInput = inputEl || container;
+    const headerEl = extractQuestionHeaderEl(container, targetInput);
+    let questionText = headerEl ? cleanCloneText(headerEl) : '';
+
+    if (!questionText && targetInput?.getAttribute?.('aria-label')) {
+      questionText = targetInput.getAttribute('aria-label').trim();
+    }
+
+    if (!questionText && container) {
+      const raw = container.innerText ? container.innerText.split('\n') : [cleanCloneText(container)];
+      const firstMeaningful = raw.map(s => s.trim()).find(s => s && !/^(?:save to speedfill|saved!|empty|\*)$/i.test(s));
+      questionText = firstMeaningful || '';
+    }
+
+    return normalizeQuestionKeywords(questionText);
+  }
+
+  function extractFieldAnswer(container, inputEl = null) {
+    const targetInput = inputEl || container;
+    if (!targetInput) return '';
+
+    if (targetInput.type === 'radio') {
+      const scope = container || findQuestionWrapper(targetInput) || document;
+      const selected = scope.querySelector?.('input[type="radio"]:checked');
+      if (!selected) return '';
+      const lbl = getRadioLabelText(selected, scope);
+      return String(lbl || selected.value || '').replace(/\s+/g, ' ').trim();
+    }
+
+    if (targetInput.type === 'checkbox') {
+      const scope = container || findQuestionWrapper(targetInput) || document;
+      const checked = Array.from(scope.querySelectorAll?.('input[type="checkbox"]:checked') || []);
+      return checked.map(cb => getCheckboxLabelText(cb, scope)).filter(Boolean).join(', ').trim();
+    }
+
+    if (targetInput.tagName === 'SELECT') {
+      const opt = targetInput.options?.[targetInput.selectedIndex];
+      const val = String(targetInput.value || '').trim();
+      const text = String(opt?.text || val || '').replace(/\s+/g, ' ').trim();
+      if (!val || DROPDOWN_PLACEHOLDER_RE.test(text)) return '';
+      return text;
+    }
+
+    if (isCustomDropdownEl(targetInput)) {
+      const text = String(targetInput.textContent || targetInput.innerText || '').replace(/\s+/g, ' ').trim();
+      if (!text || DROPDOWN_PLACEHOLDER_RE.test(text)) return '';
+      return text;
+    }
+
+    if (targetInput.tagName === 'INPUT' || targetInput.tagName === 'TEXTAREA') {
+      if (targetInput.type === 'password' || targetInput.type === 'file' || targetInput.type === 'hidden') return '';
+      return String(targetInput.value ?? '').trim();
+    }
+
+    // Fallback when container was passed without direct input reference
+    if (container && container.querySelector) {
+      const nestedInput = container.querySelector('textarea, select, input[type="text"], input[type="number"], input[type="email"], input[type="tel"], input[type="date"], input[type="url"], input:not([type]), button[aria-haspopup="listbox"], [role="combobox"]');
+      if (nestedInput && nestedInput !== container) {
+        return extractFieldAnswer(container, nestedInput);
+      }
+      const checkedRadio = container.querySelector('input[type="radio"]:checked');
+      if (checkedRadio) return extractFieldAnswer(container, checkedRadio);
+      const checkedCb = container.querySelector('input[type="checkbox"]:checked');
+      if (checkedCb) return extractFieldAnswer(container, checkedCb);
+    }
+
+    return '';
+  }
+
+  function persistLearnedRules(rules, options = {}) {
+    if (!Array.isArray(rules) || rules.length === 0) return Promise.resolve(null);
+    const skipIfExists = options.skipIfExists !== false;
+
+    const applyLocalScreening = (screening) => {
+      if (!Array.isArray(screening)) return;
+      if (!activeProfile) activeProfile = {};
+      activeProfile = { ...activeProfile, screening };
+    };
+
+    const fallbackLocalSave = () => new Promise((resolve) => {
+      chrome.storage.local.get(['userProfile', 'autoApplierSettings'], (res) => {
+        const p = res?.userProfile ? { ...res.userProfile } : (activeProfile ? { ...activeProfile } : {});
+        const screening = Array.isArray(p.screening) ? [...p.screening] : [];
+        const normKey = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
+        const added = [];
+        const updated = [];
+        let changed = false;
+
+        for (const rule of rules) {
+          const keywords = String(rule?.keywords || '').replace(/\s+/g, ' ').trim();
+          const answer = String(rule?.answer || '').replace(/\s+/g, ' ').trim();
+          if (!keywords || !answer) continue;
+          const kwNorm = normKey(keywords);
+          const ansNorm = normKey(answer);
+          if (screening.some(item => normKey(item.keywords) === kwNorm && normKey(item.answer) === ansNorm)) continue;
+          const kwIdx = screening.findIndex(item => normKey(item.keywords) === kwNorm);
+          if (kwIdx !== -1) {
+            if (skipIfExists) continue;
+            screening[kwIdx] = { keywords, answer };
+            updated.push({ keywords, answer });
+            changed = true;
+          } else {
+            screening.push({ keywords, answer });
+            added.push({ keywords, answer });
+            changed = true;
+          }
+        }
+
+        if (changed) {
+          p.screening = screening;
+          chrome.storage.local.set({ userProfile: p }, () => {
+            activeProfile = {
+              ...p,
+              autoApplierSettings: p.autoApplierSettings || res?.autoApplierSettings || activeProfile?.autoApplierSettings
+            };
+            resolve({ success: true, screening, added, updated, changed });
+          });
+        } else {
+          applyLocalScreening(screening);
+          resolve({ success: true, screening, added, updated, changed: false });
+        }
+      });
+    });
+
+    if (rules.length === 1 && options.useSingleAction) {
+      return sendRuntimeMessageSafe({
+        action: 'UPSERT_QA_RULE',
+        rule: rules[0],
+        skipIfExists
+      }).then(resp => {
+        if (resp?.success) {
+          applyLocalScreening(resp.screening);
+          return resp;
+        }
+        return fallbackLocalSave();
+      });
+    }
+
+    return sendRuntimeMessageSafe({
+      action: 'UPSERT_QA_RULES_BATCH',
+      rules,
+      skipIfExists
+    }).then(resp => {
+      if (resp?.success) {
+        applyLocalScreening(resp.screening);
+        return resp;
+      }
+      return fallbackLocalSave();
+    });
+  }
+
+  function markSaveButtonsInScopeAsSaved(scope) {
+    if (!scope || !scope.querySelectorAll) return;
+    scope.querySelectorAll('.speedfill-save-btn:not(.saved)').forEach(btn => {
+      btn.innerHTML = '✅ Saved!';
+      btn.classList.add('saved');
+      btn.disabled = true;
+    });
+  }
+
+  /**
+   * Automatically learn user-answered questions on step advance or application submit
+   */
+  function autoLearnStepAnswers(containerArg, triggerReason = 'advance') {
+    const appContainer = containerArg || window.SpeedFillMatcher?.getAppContainer();
+    if (!appContainer || !isApplyPageContext(appContainer)) return [];
+
+    const rulesByKw = new Map();
+    const learnedScopes = [];
+    const seenGroups = new Set();
+
+    const recordCandidate = (scope, inputEl) => {
+      if (!scope && !inputEl) return;
+      const target = inputEl || scope;
+      if (window.SpeedFillMatcher?.isNonApplicationInput?.(target)) return;
+      if (target.type === 'password' || target.type === 'file' || target.type === 'hidden') return;
+
+      const keywords = extractQuestionKeywords(scope || target, target);
+      if (!keywords || keywords.length < 2 || keywords === 'unknown question') return;
+      if (SENSITIVE_LEARN_RE.test(keywords) || STANDARD_PROFILE_LEARN_RE.test(keywords)) return;
+
+      const answer = extractFieldAnswer(scope || target, target);
+      if (!answer || answer.length > 250 || DROPDOWN_PLACEHOLDER_RE.test(answer)) return;
+
+      rulesByKw.set(keywords, { keywords, answer });
+      if (scope) learnedScopes.push(scope);
+    };
+
+    // 1. User-edited radio & checkbox groups
+    const groups = appContainer.querySelectorAll?.('fieldset, [role="radiogroup"], [role="group"], .ia-Questions-item, div[class*="Question"], [class*="FormGroup"]') || [];
+    groups.forEach(group => {
+      if (window.SpeedFillMatcher?.isInsideExcludedContainer?.(group)) return;
+      const choices = Array.from(group.querySelectorAll?.('input[type="radio"], input[type="checkbox"]') || []);
+      if (choices.length === 0) return;
+      const groupEdited = group.dataset?.speedfillUserEdited === 'true' || choices.some(c => c.dataset?.speedfillUserEdited === 'true');
+      if (!groupEdited) return;
+      const groupKey = choices.map(c => c.name || c.id || '').join('|');
+      if (groupKey && seenGroups.has(groupKey)) return;
+      if (groupKey) seenGroups.add(groupKey);
+      const checkedChoice = choices.find(c => c.checked);
+      if (checkedChoice) {
+        recordCandidate(group, checkedChoice);
+      }
+    });
+
+    // 2. User-edited text, number, email, tel, date, url, textarea, select
+    const editedFields = appContainer.querySelectorAll?.(
+      'input[data-speedfill-user-edited="true"], textarea[data-speedfill-user-edited="true"], select[data-speedfill-user-edited="true"]'
+    ) || [];
+    editedFields.forEach(el => {
+      if (el.type === 'radio' || el.type === 'checkbox') return;
+      const wrapper = findQuestionWrapper(el) || el;
+      recordCandidate(wrapper, el);
+    });
+
+    // 3. User-edited custom React dropdowns
+    const editedDropdowns = appContainer.querySelectorAll?.(
+      'button[aria-haspopup="listbox"][data-speedfill-user-edited="true"], [role="combobox"][data-speedfill-user-edited="true"]'
+    ) || [];
+    editedDropdowns.forEach(el => {
+      const wrapper = findQuestionWrapper(el) || el;
+      recordCandidate(wrapper, el);
+    });
+
+    const rules = Array.from(rulesByKw.values());
+    if (rules.length === 0) return [];
+
+    // Do not overwrite manually curated rules from popup or explicit "Save to SpeedFill" clicks
+    persistLearnedRules(rules, { skipIfExists: true }).then(resp => {
+      const addedCount = resp?.added?.length || 0;
+      if (addedCount > 0) {
+        console.log(`[Indeed Auto-Applier] Auto-learned ${addedCount} Q&A rule(s) on ${triggerReason}:`, resp.added);
+      }
+    }).catch(() => {});
+
+    learnedScopes.forEach(scope => {
+      markSaveButtonsInScopeAsSaved(scope);
+      if (scope.parentElement) markSaveButtonsInScopeAsSaved(scope.parentElement);
+    });
+
+    return rules;
+  }
+
   /**
    * Inject 1-click "💾 Save to SpeedFill" button for user to instantly save manual answers into QA Bank
    */
   function injectSaveButton(container, inputEl = null) {
+    if (!container) return;
     if (container.querySelector('.speedfill-save-btn')) return;
     if (container.parentElement && container.parentElement.querySelector('.speedfill-save-btn')) return;
     if (container.dataset.speedfillSaveInjected === 'true') return;
+
+    const targetInput = inputEl || container;
+    if (targetInput.type === 'password' || targetInput.type === 'file') return;
 
     container.dataset.speedfillSaveInjected = 'true';
 
@@ -1190,100 +1600,68 @@
       e.preventDefault();
       e.stopPropagation();
 
-      const targetInput = inputEl || container;
-      const appContainer = window.SpeedFillMatcher?.getAppContainer() || document;
+      const liveTarget = inputEl || container;
+      const questionText = extractQuestionKeywords(container, liveTarget);
+      const answerText = extractFieldAnswer(container, liveTarget);
 
-      let headerEl = null;
-      if (inputEl && inputEl.type === 'radio') {
-        headerEl = container.querySelector('legend, h1, h2, h3, h4, label, [class*="label"], [class*="header"]');
-      } else {
-        headerEl = appContainer.querySelector(`label[for="${CSS.escape(targetInput.id)}"]`) || container.closest('label') || container.previousElementSibling;
-      }
-
-      let questionText = '';
-      if (headerEl) {
-        const clone = headerEl.cloneNode(true);
-        clone.querySelectorAll('.speedfill-save-btn').forEach(b => b.remove());
-        questionText = clone.textContent.trim();
-      }
-
-      if (!questionText && container.parentElement) {
-        const clone = container.parentElement.cloneNode(true);
-        clone.querySelectorAll('.speedfill-save-btn').forEach(b => b.remove());
-        questionText = clone.innerText ? clone.innerText.split('\n')[0] : clone.textContent.trim();
-      }
-
-      if (!questionText) questionText = 'Unknown Question';
-
-      questionText = questionText
-        .replace(/how would you rate your/gi, '')
-        .replace(/what is/gi, '')
-        .replace(/please select/gi, '')
-        .replace(/[^a-zA-Z0-9 ]/g, '')
-        .toLowerCase()
-        .substring(0, 80)
-        .trim();
-
-      let answerText = '';
-      if (inputEl && inputEl.type === 'radio') {
-        const selected = container.querySelector('input[type="radio"]:checked');
-        answerText = selected ? getRadioLabelText(selected, container) : '';
-      } else if (inputEl && inputEl.type === 'checkbox') {
-        const checked = Array.from(container.querySelectorAll('input[type="checkbox"]:checked'));
-        answerText = checked.map(cb => getCheckboxLabelText(cb, container)).filter(Boolean).join(', ');
-      } else if (targetInput && targetInput.tagName === 'SELECT') {
-        const opt = targetInput.options?.[targetInput.selectedIndex];
-        answerText = (opt?.text || targetInput.value || '').trim();
-      } else {
-        answerText = targetInput.value;
+      if (!questionText || questionText.length < 2) {
+        btn.innerHTML = '❌ No Question';
+        setTimeout(() => { if (!btn.classList.contains('saved')) btn.innerHTML = '💾 Save to SpeedFill'; }, 1500);
+        return;
       }
 
       if (!answerText) {
         btn.innerHTML = '❌ Empty';
-        setTimeout(() => btn.innerHTML = '💾 Save to SpeedFill', 1500);
+        setTimeout(() => { if (!btn.classList.contains('saved')) btn.innerHTML = '💾 Save to SpeedFill'; }, 1500);
         return;
       }
 
-      chrome.storage.local.get(['userProfile', 'autoApplierSettings'], (res) => {
-        const p = res?.userProfile ? { ...res.userProfile } : (activeProfile ? { ...activeProfile } : {});
-        if (!Array.isArray(p.screening)) p.screening = [];
-        p.screening = [...p.screening, { keywords: questionText, answer: answerText }];
-        chrome.storage.local.set({ userProfile: p }, () => {
-          activeProfile = {
-            ...p,
-            autoApplierSettings: p.autoApplierSettings || res?.autoApplierSettings || activeProfile?.autoApplierSettings
-          };
-          btn.innerHTML = '✅ Saved!';
-          btn.classList.add('saved');
-          btn.disabled = true;
-          console.log('[Indeed Auto-Applier] Saved new Q&A to QA Bank:', questionText, '->', answerText);
+      persistLearnedRules([{ keywords: questionText, answer: answerText }], {
+        skipIfExists: false,
+        useSingleAction: true
+      }).then(() => {
+        btn.innerHTML = '✅ Saved!';
+        btn.classList.add('saved');
+        btn.disabled = true;
+        console.log('[Indeed Auto-Applier] Saved new Q&A to QA Bank:', questionText, '->', answerText);
 
-          setTimeout(() => {
-            handleUserManualInput({ isTrusted: true, target: targetInput });
-          }, 300);
-        });
+        setTimeout(() => {
+          handleUserManualInput({ isTrusted: true, target: liveTarget });
+        }, 300);
       });
     });
 
-    if (inputEl && inputEl.type === 'radio') {
-      const header = container.querySelector('legend, h1, h2, h3, h4, label, [class*="label"], [class*="header"]');
+    const isGroupChoice = targetInput && (targetInput.type === 'radio' || targetInput.type === 'checkbox');
+    if (isGroupChoice) {
+      const header = extractQuestionHeaderEl(container, targetInput);
       if (header) {
         header.appendChild(btn);
       } else {
         container.appendChild(btn);
       }
     } else {
-      const wrapper = container.closest('.ia-Questions-item') || container.parentElement;
-      if (wrapper && wrapper.nextSibling) {
-        wrapper.parentNode.insertBefore(btn, wrapper.nextSibling);
-      } else if (wrapper) {
-        wrapper.parentNode.appendChild(btn);
-      } else {
+      const wrapper = container.closest?.('.ia-Questions-item') || container.parentElement;
+      if (wrapper && wrapper.parentNode) {
+        if (wrapper.nextSibling) {
+          wrapper.parentNode.insertBefore(btn, wrapper.nextSibling);
+        } else {
+          wrapper.parentNode.appendChild(btn);
+        }
+      } else if (container.parentNode) {
         container.parentNode.insertBefore(btn, container.nextSibling);
       }
       btn.style.display = 'block';
       btn.style.marginTop = '6px';
       btn.style.marginLeft = '0';
+    }
+  }
+
+  function markFieldAndWrapperUserEdited(el) {
+    if (!el) return;
+    if (el.dataset) el.dataset.speedfillUserEdited = 'true';
+    const wrapper = findQuestionWrapper(el);
+    if (wrapper && (el.type === 'radio' || el.type === 'checkbox' || isCustomDropdownEl(el))) {
+      wrapper.dataset.speedfillUserEdited = 'true';
     }
   }
 
@@ -1293,9 +1671,39 @@
     consecutiveStuckPolls = 0;
     const target = e.target;
     if (!target) return;
-    if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT') {
-      target.dataset.speedfillUserEdited = 'true';
+    if (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || isCustomDropdownEl(target)) {
+      markFieldAndWrapperUserEdited(target);
     }
+  }
+
+  function resolveChoiceInputFromClickTarget(target) {
+    if (!target) return null;
+    if (target.tagName === 'INPUT' && (target.type === 'radio' || target.type === 'checkbox')) return target;
+    const lbl = target.closest?.('label');
+    if (lbl) {
+      const forId = lbl.getAttribute?.('for');
+      if (forId) {
+        const linked = document.getElementById(forId);
+        if (linked && (linked.type === 'radio' || linked.type === 'checkbox')) return linked;
+      }
+      const nested = lbl.querySelector?.('input[type="radio"], input[type="checkbox"]');
+      if (nested) return nested;
+    }
+    return null;
+  }
+
+  function isAdvanceActionButton(btn) {
+    if (!btn) return false;
+    const testId = (btn.getAttribute?.('data-testid') || '').toLowerCase();
+    const aria = (btn.getAttribute?.('aria-label') || '').toLowerCase();
+    const text = (btn.textContent || btn.innerText || btn.value || '').toLowerCase().trim();
+    if (text.includes('feedback') || text.includes('report') || text.includes('save to speedfill')) return false;
+    return (
+      testId.includes('continue') || aria.includes('continue') || text === 'continue' || text.includes('continue') ||
+      testId.includes('review') || aria.includes('review') || text.includes('review your application') || text.includes('review application') ||
+      testId.includes('next') || aria.includes('next') || text === 'next' || text.includes('next') ||
+      testId.includes('submit') || aria.includes('submit') || text.includes('submit your application') || text.includes('submit application')
+    );
   }
 
   function handleUserManualInput(e) {
@@ -1306,21 +1714,22 @@
     const el = e.target;
     if (!el) return;
 
-    if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') {
-      el.dataset.speedfillUserEdited = 'true';
-    }
-    const wrapper = el.closest('[class*="FormGroup"], .ia-Questions-item, div[class*="Question"]');
+    const isEditableControl = ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName) || isCustomDropdownEl(el);
+    if (!isEditableControl) return;
 
-    if (!window.SpeedFillMatcher?.isSearchInput(el)) {
+    markFieldAndWrapperUserEdited(el);
+    const wrapper = findQuestionWrapper(el);
+
+    if (!window.SpeedFillMatcher?.isSearchInput(el) && el.type !== 'password' && el.type !== 'file') {
       if (wrapper && !wrapper.dataset.speedfillSaveInjected) {
-        setTimeout(() => injectSaveButton(wrapper, el.tagName === 'INPUT' ? el : null), 200);
+        setTimeout(() => injectSaveButton(wrapper, el), 200);
       } else if (el.type !== 'radio' && el.type !== 'checkbox' && el.tagName !== 'DIV' && !el.dataset.speedfillSaveInjected) {
-        setTimeout(() => injectSaveButton(el), 200);
+        setTimeout(() => injectSaveButton(el, el), 200);
       }
     }
 
     const appContainer = window.SpeedFillMatcher?.getAppContainer() || document.querySelector('[data-testid="ia-container"], #ia-container, div[role="dialog"]');
-    if (!appContainer) return;
+    if (!appContainer || !isApplyPageContext(appContainer)) return;
 
     const remainingUnmatched = checkUnmatchedUnfilledFields(appContainer);
 
@@ -1333,22 +1742,71 @@
     }
   }
 
-  function attachInteractiveAutoAdvanceListeners(containerArg) {
-    const appContainer = containerArg || window.SpeedFillMatcher?.getAppContainer() || document.querySelector('[data-testid="ia-container"], #ia-container, div[role="dialog"]');
-    if (!appContainer) return;
+  function attachInteractiveAutoAdvanceListeners() {
+    if (globalInteractiveListenersAttached) return;
+    globalInteractiveListenersAttached = true;
 
-    if (appContainer.dataset.speedfillListenersAttached) return;
+    const isTargetInApplyContext = (target) => {
+      if (!target || target.nodeType !== 1) return false;
+      const appContainer = window.SpeedFillMatcher?.getAppContainer() || document.querySelector('[data-testid="ia-container"], #ia-container, div[role="dialog"]');
+      if (!appContainer || !isApplyPageContext(appContainer)) return false;
+      return appContainer.contains(target);
+    };
 
-    appContainer.addEventListener('focusin', handleUserInteractionStart, true);
-    appContainer.addEventListener('change', handleUserManualInput);
-    appContainer.addEventListener('input', handleUserManualInput);
-    appContainer.addEventListener('click', (e) => {
-      if (e.target && (e.target.tagName === 'INPUT' || e.target.type === 'radio' || e.target.type === 'checkbox')) {
-        setTimeout(() => handleUserManualInput(e), 100);
+    document.addEventListener('focusin', (e) => {
+      if (!isTargetInApplyContext(e.target)) return;
+      handleUserInteractionStart(e);
+    }, true);
+
+    document.addEventListener('change', (e) => {
+      if (!e.isTrusted || !isTargetInApplyContext(e.target)) return;
+      handleUserManualInput(e);
+    }, true);
+
+    document.addEventListener('input', (e) => {
+      if (!e.isTrusted || !isTargetInApplyContext(e.target)) return;
+      handleUserManualInput(e);
+    }, true);
+
+    document.addEventListener('click', (e) => {
+      if (!e.isTrusted) return;
+      const target = e.target;
+      if (!target || target.nodeType !== 1) return;
+
+      // Track clicks on custom React dropdown triggers and their listbox options (listbox may be portaled outside container)
+      const dropdownTrigger = target.closest?.('button[aria-haspopup="listbox"], [role="combobox"], [role="button"][aria-haspopup="listbox"]');
+      if (dropdownTrigger && isTargetInApplyContext(dropdownTrigger)) {
+        lastActiveDropdownEl = dropdownTrigger;
+        markFieldAndWrapperUserEdited(dropdownTrigger);
+        return;
       }
-    });
 
-    appContainer.dataset.speedfillListenersAttached = 'true';
+      const listboxOption = target.closest?.('[role="option"], [role="listbox"] li, [role="listbox"] button');
+      if (listboxOption && lastActiveDropdownEl && (!document.contains || document.contains(lastActiveDropdownEl))) {
+        const triggerRef = lastActiveDropdownEl;
+        markFieldAndWrapperUserEdited(triggerRef);
+        setTimeout(() => handleUserManualInput({ isTrusted: true, target: triggerRef }), 150);
+        return;
+      }
+
+      if (!isTargetInApplyContext(target)) return;
+
+      // Catch clicks on wrapped radio/checkbox labels or styled option cards
+      const choiceInput = resolveChoiceInputFromClickTarget(target);
+      if (choiceInput) {
+        markFieldAndWrapperUserEdited(choiceInput);
+        setTimeout(() => handleUserManualInput({ isTrusted: true, target: choiceInput }), 100);
+        return;
+      }
+
+      // Catch manual Continue / Next / Review / Submit clicks to auto-learn all edited answers on the step
+      const btn = target.closest?.('button, a[role="button"], input[type="button"], input[type="submit"], div[role="button"]');
+      if (btn && !window.SpeedFillMatcher?.isInsideExcludedContainer?.(btn) && isAdvanceActionButton(btn)) {
+        const appContainer = window.SpeedFillMatcher?.getAppContainer() || document.querySelector('[data-testid="ia-container"], #ia-container, div[role="dialog"]');
+        const isSubmit = /submit/i.test(`${btn.getAttribute?.('data-testid') || ''} ${btn.getAttribute?.('aria-label') || ''} ${btn.textContent || btn.value || ''}`);
+        autoLearnStepAnswers(appContainer, isSubmit ? 'manual_submit' : 'manual_continue');
+      }
+    }, true);
   }
 
   /**
@@ -1714,6 +2172,7 @@
   }
 
   // Initialization & autonomous start
+  attachInteractiveAutoAdvanceListeners();
   checkAndReportSubmission();
   loadProfile(() => {
     setupDOMObserver();
@@ -1745,6 +2204,11 @@
     handleRadioGroups,
     handleCheckboxGroups,
     checkUnmatchedUnfilledFields,
+    extractQuestionKeywords,
+    extractFieldAnswer,
+    matchesScreeningRule,
+    autoLearnStepAnswers,
+    injectSaveButton,
     getValidDateForInput,
     checkCaptcha,
     isApplicationSubmitted,

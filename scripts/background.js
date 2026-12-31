@@ -324,19 +324,96 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       const data = await chrome.storage.local.get(['userProfile']);
       const prof = data.userProfile || {};
       const screening = Array.isArray(prof.screening) ? [...prof.screening] : [];
+      const normKey = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
+      const keywords = String(request.rule.keywords || '').replace(/\s+/g, ' ').trim();
+      const answer = String(request.rule.answer || '').replace(/\s+/g, ' ').trim();
+      if (!keywords || !answer) {
+        return { success: false, error: 'empty_rule', screening };
+      }
+
+      let changed = false;
+      let skipped = false;
+      let duplicate = false;
+
       if (request.original) {
         const idx = screening.findIndex(item => item.keywords === request.original.keywords && item.answer === request.original.answer);
         if (idx !== -1) {
-          screening[idx] = { keywords: request.rule.keywords, answer: request.rule.answer };
+          screening[idx] = { keywords, answer };
         } else {
-          screening.push({ keywords: request.rule.keywords, answer: request.rule.answer });
+          screening.push({ keywords, answer });
         }
+        changed = true;
       } else {
-        screening.push({ keywords: request.rule.keywords, answer: request.rule.answer });
+        const targetKwNorm = normKey(keywords);
+        const targetAnsNorm = normKey(answer);
+        const exactIdx = screening.findIndex(item => normKey(item.keywords) === targetKwNorm && normKey(item.answer) === targetAnsNorm);
+        const kwIdx = screening.findIndex(item => normKey(item.keywords) === targetKwNorm);
+
+        if (exactIdx !== -1) {
+          duplicate = true;
+        } else if (kwIdx !== -1) {
+          if (request.skipIfExists) {
+            skipped = true;
+          } else {
+            screening[kwIdx] = { keywords, answer };
+            changed = true;
+          }
+        } else {
+          screening.push({ keywords, answer });
+          changed = true;
+        }
       }
-      prof.screening = screening;
-      await chrome.storage.local.set({ userProfile: prof });
-      return { success: true, screening };
+
+      if (changed) {
+        prof.screening = screening;
+        await chrome.storage.local.set({ userProfile: prof });
+      }
+      return { success: true, screening, changed, skipped, duplicate };
+    })
+      .then(res => sendResponse(res))
+      .catch(err => sendResponse({ success: false, error: err.message }));
+    return true;
+  }
+
+  if (request.action === 'UPSERT_QA_RULES_BATCH' && Array.isArray(request.rules)) {
+    enqueueStorageOp(async () => {
+      const data = await chrome.storage.local.get(['userProfile']);
+      const prof = data.userProfile || {};
+      const screening = Array.isArray(prof.screening) ? [...prof.screening] : [];
+      const normKey = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
+      const skipIfExists = request.skipIfExists !== false;
+      const added = [];
+      const updated = [];
+      let changed = false;
+
+      for (const rule of request.rules) {
+        const keywords = String(rule?.keywords || '').replace(/\s+/g, ' ').trim();
+        const answer = String(rule?.answer || '').replace(/\s+/g, ' ').trim();
+        if (!keywords || !answer) continue;
+
+        const targetKwNorm = normKey(keywords);
+        const targetAnsNorm = normKey(answer);
+        const exactIdx = screening.findIndex(item => normKey(item.keywords) === targetKwNorm && normKey(item.answer) === targetAnsNorm);
+        if (exactIdx !== -1) continue;
+
+        const kwIdx = screening.findIndex(item => normKey(item.keywords) === targetKwNorm);
+        if (kwIdx !== -1) {
+          if (skipIfExists) continue;
+          screening[kwIdx] = { keywords, answer };
+          updated.push({ keywords, answer });
+          changed = true;
+        } else {
+          screening.push({ keywords, answer });
+          added.push({ keywords, answer });
+          changed = true;
+        }
+      }
+
+      if (changed) {
+        prof.screening = screening;
+        await chrome.storage.local.set({ userProfile: prof });
+      }
+      return { success: true, screening, added, updated, changed };
     })
       .then(res => sendResponse(res))
       .catch(err => sendResponse({ success: false, error: err.message }));
